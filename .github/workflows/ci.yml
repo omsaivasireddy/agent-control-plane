@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_USER: acp
           POSTGRES_PASSWORD: acp
@@ -38,5 +38,7 @@ jobs:
         run: pip install -e "apps/api[dev]"
       - name: Lint
         run: cd apps/api && ruff check .
+      - name: Migrate
+        run: cd apps/api && alembic upgrade head
       - name: Test
         run: cd apps/api && pytest -q
