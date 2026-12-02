@@ -17,10 +17,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.core.db import SessionLocal, engine
 from app.core.policy import PolicyMode
 from app.core.roles import Role
-from app.core.security import generate_api_key, hash_api_key
-from app.models.api_key import ApiKey
 from app.models.policy import Policy
 from app.models.tenant import Tenant
+from app.services.credentials import create_api_key
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -75,17 +74,12 @@ async def _create_tenant(name: str) -> None:
 
 async def _create_key(tenant_ref: str, name: str, role: str) -> None:
     tenant = await _resolve_tenant(tenant_ref)
-    raw_key = generate_api_key()
     async with SessionLocal() as session:
-        session.add(
-            ApiKey(
-                tenant_id=tenant.id,
-                name=name,
-                key_hash=hash_api_key(raw_key),
-                role=role,
-            )
+        key, raw_key = await create_api_key(
+            session, tenant_id=tenant.id, name=name, role=role
         )
         await session.commit()
+        role = key.role
     print(f"created {role} key {name!r} for tenant {tenant.name} ({tenant.id})")
     print(raw_key)
     print("Store this key now: only its hash is saved.")

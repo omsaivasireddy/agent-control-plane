@@ -3,8 +3,9 @@
 A self-hosted, multi-tenant control plane for LLM agents. It sits between an agent and its tools
 and makes tool calls exactly-once, budgeted, approvable and replayable.
 
-> Status: module 2 of 10. The idempotent ledger, policy engine, approvals and the `/v1` API
-> with API-key auth work end to end. Execution, budgets, replay and the console are next.
+> Status: module 3 of 10. The idempotent ledger, policy engine, approvals, and the `/v1` API
+> with API-key and OIDC authentication work end to end. Execution, budgets, replay and the
+> console are next.
 
 ## What works today
 - `POST /v1/actions` with an `Idempotency-Key`: concurrent duplicates create exactly one action.
@@ -12,6 +13,8 @@ and makes tool calls exactly-once, budgeted, approvable and replayable.
   approval. No policy means require approval.
 - Approvals bound to the exact arguments: a changed payload fails the digest check.
 - Append-only audit of every transition, tenant-scoped reads, cursor-paginated action list.
+- Two ways in: hashed API keys (`Authorization: Bearer acp_...`) and OIDC/JWT bearer tokens.
+- Admins manage their tenant's keys over HTTP: create, list, revoke, rotate.
 
 ## Why
 Agents retry, loop and act without oversight. A retry can send an email twice or issue a refund
@@ -60,6 +63,26 @@ Send the same request twice: the second returns `200` with the same id instead o
 again. `GET /v1/actions` lists actions; `POST /v1/actions/{id}/approve` takes the `args_digest`
 the approver reviewed.
 
+Admins can manage keys without the CLI:
+
+```bash
+curl -X POST localhost:8000/v1/admin/api-keys \
+  -H "Authorization: Bearer $ACP_ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"demo-approver","role":"approver"}'
+```
+
+`GET /v1/admin/api-keys` lists them, and `POST /v1/admin/api-keys/{id}/revoke` or `/rotate`
+retires a credential. Rotation returns a new raw key and revokes the old one in one step.
+
+### OIDC/JWT
+
+Set `ACP_OIDC_ISSUER`, `ACP_OIDC_AUDIENCE` and `ACP_OIDC_JWKS_URL` to accept JWTs from an
+identity provider. Signature, issuer, audience and expiry are verified against the JWKS.
+Tokens must carry `sub`, plus `tenant_id` and `role` claims (claim names configurable with
+`ACP_OIDC_TENANT_CLAIM` and `ACP_OIDC_ROLE_CLAIM`); `role` must be one of the four roles.
+Leave the three variables unset and only API keys are accepted.
+
 ## Layout
 ```
 apps/api      FastAPI service: ledger, policy, approvals, /v1 API
@@ -70,7 +93,9 @@ docs          spec, architecture and decision records
 
 ## Known limitations
 - Approved actions are not executed yet: the gateway and workers land in modules 4 and 5.
-- API keys only; OIDC/JWT and key rotation are not implemented.
+- OIDC trusts the token's `tenant_id` and `role` claims. If your provider lets users set those
+  claims themselves, map them from a trusted group instead.
+- Keys are revoked, not deleted, and last-used tracking is not implemented yet.
 - No budgets or rate limits yet (module 6); the spend cap is a per-action policy check.
 - No console or SDK yet; the API is the interface.
 - The audit table is append-only by convention, not yet enforced by database grants.

@@ -31,6 +31,17 @@ exactly-once, budgeted, approvable and replayable.
 Auth moved ahead of its original slot (ADR 0004): tenant identity is needed by every endpoint,
 so the API cannot exist without it.
 
+## Auth (module 3)
+- API keys are random 256-bit tokens prefixed `acp_`; only the SHA-256 hash is stored. The raw
+  key is printed once by the CLI. A revoked key fails authentication immediately.
+- OIDC/JWT is optional. When `ACP_OIDC_ISSUER`, `ACP_OIDC_AUDIENCE` and `ACP_OIDC_JWKS_URL` are
+  set, tokens are verified against the JWKS for signature, issuer, audience, expiry and `sub`.
+  `tenant_id` and `role` come from configurable claims and are validated.
+- Admins create, list, revoke and rotate keys for their own tenant. Rotation issues a new key
+  and revokes the old one; stored rows are never deleted, so audit history keeps a target.
+- Roles: `agent` submits, `approver` decides, `admin` does both plus key management, `viewer`
+  reads.
+
 ## Policy semantics
 - Exact tool match beats the tenant default (`tool='*'`).
 - No matching policy means require approval.

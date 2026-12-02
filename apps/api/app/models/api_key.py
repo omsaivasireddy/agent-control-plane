@@ -1,5 +1,6 @@
 import uuid
 from datetime import datetime
+from typing import Any, ClassVar
 
 from sqlalchemy import (
     CheckConstraint,
@@ -19,6 +20,7 @@ from app.core.roles import roles_sql_list
 
 class ApiKey(Base):
     __tablename__ = "api_keys"
+    __mapper_args__: ClassVar[dict[str, Any]] = {"eager_defaults": True}
     __table_args__ = (
         UniqueConstraint("key_hash", name="uq_api_keys_key_hash"),
         CheckConstraint(f"role IN ({roles_sql_list()})", name="role_valid"),

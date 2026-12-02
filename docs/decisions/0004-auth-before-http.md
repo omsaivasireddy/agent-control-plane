@@ -27,4 +27,5 @@ module.
 - Policy, approvals and the console get a real caller and real roles.
 - Durable runs and the gateway (modules 4 and 5) now have an API to hang off.
 - The spec order changes; references to module numbers in docs must be updated with it.
-- API keys are a long-lived credential: hashing, revocation and last-used tracking matter.
+- API keys are a long-lived credential: hashing, revocation and rotation matter. Last-used
+  tracking is deferred to observability (module 8) so authentication stays read-only.

@@ -14,4 +14,5 @@ async def me(principal: Annotated[Principal, Depends(get_principal)]) -> Princip
         tenant_id=principal.tenant_id,
         api_key_id=principal.api_key_id,
         role=principal.role,
+        auth_method=principal.auth_method,
     )

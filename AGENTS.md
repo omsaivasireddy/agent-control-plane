@@ -93,7 +93,12 @@ workers/  -> services/ -> models/ -> core/
 - JSON in, JSON out, `snake_case`.
 - Every endpoint resolves a `Principal` via `get_principal` or `require_roles`. Tenant identity
   never comes from the request body or a caller-supplied header.
-- Roles: `agent` submits, `approver` decides, `admin` does both, `viewer` reads.
+- Roles: `agent` submits, `approver` decides, `admin` does both and manages keys, `viewer`
+  reads.
+- Two credential types: `acp_` API keys (hash lookup) and OIDC/JWT (verified against JWKS).
+  Never add a third path that skips `get_principal`.
+- Key administration is tenant-scoped: create, list, revoke and rotate only rows whose
+  `tenant_id` is the admin's. Revoke is a timestamp; never delete a key row.
 - `POST /v1/actions` requires `Idempotency-Key`. Missing key is a 400, not a generated key.
 - Decisions must echo the `args_digest` the approver saw; the server compares it to the stored
   digest. Never trust a client-supplied digest as proof of anything.
