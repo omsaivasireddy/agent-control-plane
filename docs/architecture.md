@@ -31,12 +31,29 @@ Planned later: `apps/console` (Next.js) reads the API, `sdk/python` wraps submis
 | Path | Responsibility | Status |
 |---|---|---|
 | `apps/api/app/core` | Settings from `ACP_*` env vars, async engine and session factory | scaffolded |
-| `apps/api/app/models` | SQLAlchemy 2.0 models; one module per aggregate | scaffolded (empty) |
+| `apps/api/app/models` | SQLAlchemy 2.0 models; one module per aggregate | module 1: tenants, runs, actions, action_events |
 | `apps/api/app/routers` | HTTP surface; validation and auth only, no business rules | scaffolded (health only) |
-| `apps/api/app/services` | `ledger`, `policy`, `gateway`; all state transitions live here | scaffolded (empty) |
+| `apps/api/app/services` | `ledger`, `policy`, `gateway`; all state transitions live here | module 1: ledger |
 | `apps/api/app/workers` | Durable run execution and reconciliation of `unknown` actions | scaffolded (empty) |
 | `apps/console` | Run timeline, approval queue, cost charts | not started |
 | `sdk/python` | `@governed_tool` decorator over the submit API | not started |
+
+## Data model (module 1)
+
+| Table | Purpose | Key constraints |
+|---|---|---|
+| `tenants` | Isolation boundary; every other row is scoped to one | UUID pk |
+| `runs` | Groups actions into one agent run; durable execution is module 3 | FK to tenant |
+| `actions` | One governed tool call: args, digest, state, result | `UNIQUE (tenant_id, idempotency_key)`, state check |
+| `action_events` | Append-only audit of every transition | FK to action, `RESTRICT` delete |
+
+Indexes exist for the three read paths that matter: the approval queue
+(`tenant_id, state, created_at`), a tenant's recent actions (`tenant_id, created_at`), and a run
+timeline (`run_id, created_at`). Events are read by `(action_id, id)`.
+
+`api_keys`, `approvals` and `policies` are deliberately not created yet. They belong to modules
+7, 2 and 2 respectively; creating them now would guess at columns that auth and policy design
+have not settled.
 
 ## Request path for a governed action
 
