@@ -35,6 +35,9 @@ Build order is fixed by `docs/spec.md`. Do not start a module before the one bef
    `app/core/config.py`. Do not read `os.environ` anywhere else.
 9. **No feature without tests.** Every module ships with tests; concurrency and crash behaviour
    get their own tests. A PR that only adds code is incomplete.
+10. **Policy is evaluated once per action.** The decision is snapshotted on the row
+    (`policy_mode`, `policy_reason`). A duplicate submit or retry never re-evaluates policy, so
+    an edited policy cannot silently change an existing action.
 
 ## Layering
 
@@ -84,16 +87,20 @@ workers/  -> services/ -> models/ -> core/
 - The suite must pass from a fresh clone with `make up && make migrate && make test`.
 - Do not weaken a test to make it pass. If behaviour is wrong, fix the behaviour.
 
-## API rules (when the HTTP layer lands)
+## API rules
 
 - Version everything under `/v1`.
 - JSON in, JSON out, `snake_case`.
-- Tenant identity comes from authentication, never from the request body or a caller-supplied
-  header. Do not add endpoints before auth defines that seam.
-- A submit endpoint requires an idempotency key. Missing key is a 400, not a generated key.
-- Map ledger errors deliberately: `IdempotencyConflict` -> 409, `ActionNotFound` -> 404,
-  `InvalidTransition` -> 409.
+- Every endpoint resolves a `Principal` via `get_principal` or `require_roles`. Tenant identity
+  never comes from the request body or a caller-supplied header.
+- Roles: `agent` submits, `approver` decides, `admin` does both, `viewer` reads.
+- `POST /v1/actions` requires `Idempotency-Key`. Missing key is a 400, not a generated key.
+- Decisions must echo the `args_digest` the approver saw; the server compares it to the stored
+  digest. Never trust a client-supplied digest as proof of anything.
+- Map errors deliberately: `IdempotencyConflict`, `InvalidTransition` and
+  `ApprovalDigestMismatch` -> 409; `ActionNotFound` -> 404; invalid input -> 400.
 - Never return another tenant's row, including in error messages.
+- Never log a raw API key. Only the hash is stored; the raw value is printed once by the CLI.
 
 ## Performance rules
 
@@ -119,6 +126,14 @@ make up        # postgres (pgvector), redis, api
 make migrate   # alembic upgrade head in the api container
 make test      # pytest; needs Postgres running and migrated
 make lint      # ruff
+```
+
+Bootstrap data with the CLI (inside the api container):
+
+```bash
+python -m app.cli create-tenant --name acme
+python -m app.cli create-key --tenant acme --name demo-agent --role agent
+python -m app.cli set-policy --tenant acme --tool email.send --mode auto_approve
 ```
 
 On Windows without `make`, use the venv directly:

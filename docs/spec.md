@@ -16,15 +16,28 @@ exactly-once, budgeted, approvable and replayable.
 
 ## Modules and build order
 1. Action ledger: idempotent submit, state machine, audit log
-2. Policy engine: per-tool rules (auto-approve, require approval, block), spend caps
-3. Durable runs: multi-step runs checkpointed in Postgres, resume after worker crash
-4. LLM gateway: provider routing, fallback, retries, cache, token and cost metering
-5. Budgets and limits: per-tenant and per-run budgets, Redis rate limits
-6. Replay and evals: record runs, replay against a new prompt or model, red-team set for policies
-7. Auth: API keys, OIDC/JWT, roles (admin, approver, viewer)
+2. Policy engine: per-tool rules (auto-approve, require approval, block), spend caps,
+   approval bound to the argument digest
+3. Auth and API surface: API keys, OIDC/JWT, roles (agent, approver, admin, viewer),
+   versioned `/v1` endpoints
+4. Durable runs: multi-step runs checkpointed in Postgres, resume after worker crash
+5. LLM gateway: provider routing, fallback, retries, cache, token and cost metering
+6. Budgets and limits: per-tenant and per-run budgets, Redis rate limits
+7. Replay and evals: record runs, replay against a new prompt or model, red-team set for policies
 8. Observability: OpenTelemetry traces, Prometheus metrics, dashboard
 9. Python SDK: `@governed_tool` decorator
 10. Console UI: run timeline, approval queue, cost charts
+
+Auth moved ahead of its original slot (ADR 0004): tenant identity is needed by every endpoint,
+so the API cannot exist without it.
+
+## Policy semantics
+- Exact tool match beats the tenant default (`tool='*'`).
+- No matching policy means require approval.
+- `max_amount` reads `args[amount]`, or the field named by `rules_json.amount_field`. Above the
+  cap escalates to approval; a missing or invalid amount with a cap also requires approval.
+- The decision is snapshotted on the action (`policy_mode`, `policy_reason`). A retry never
+  re-evaluates policy, so an edited policy cannot silently change an existing action.
 
 ## Action state machine
 pending -> approved -> running -> succeeded | failed
@@ -34,14 +47,16 @@ running -> unknown (worker died; needs reconciliation)
 
 ## Core tables (first sketch)
 - tenants(id, name)
-- api_keys(id, tenant_id, key_hash, role)
-- runs(id, tenant_id, status, created_at)
+- api_keys(id, tenant_id, name, key_hash, role, created_at, revoked_at)
+- runs(id, tenant_id, status, created_at, updated_at)
 - actions(id, tenant_id, run_id, tool, args_json, args_digest, idempotency_key,
-  state, result_json, error, created_at, updated_at)
+  state, policy_mode, policy_reason, result_json, error, created_at, updated_at)
   - UNIQUE (tenant_id, idempotency_key)
 - action_events(id, action_id, from_state, to_state, actor, at, note)
-- approvals(id, action_id, args_digest, decided_by, decision, at)
+- approvals(id, tenant_id, action_id, args_digest, decided_by, decision, note, at)
+  - UNIQUE (action_id)
 - policies(id, tenant_id, tool, mode, max_amount, rules_json)
+  - UNIQUE (tenant_id, tool)
 
 ## Measured results to record (for the README and resume)
 - Duplicates executed across N parallel duplicate submits (target 0)

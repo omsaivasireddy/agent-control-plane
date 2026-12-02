@@ -2,7 +2,18 @@
 
 from app.models.action import Action
 from app.models.action_event import ActionEvent
+from app.models.api_key import ApiKey
+from app.models.approval import Approval
+from app.models.policy import Policy
 from app.models.run import Run
 from app.models.tenant import Tenant
 
-__all__ = ["Action", "ActionEvent", "Run", "Tenant"]
+__all__ = [
+    "Action",
+    "ActionEvent",
+    "ApiKey",
+    "Approval",
+    "Policy",
+    "Run",
+    "Tenant",
+]

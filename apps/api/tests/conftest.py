@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import (
@@ -11,8 +12,10 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.config import settings
+from app.core.db import get_session
+from app.main import app
 
-_TABLES = "action_events, actions, runs, tenants"
+_TABLES = "action_events, approvals, actions, policies, api_keys, runs, tenants"
 
 
 @pytest.fixture
@@ -40,3 +43,20 @@ async def db(engine: AsyncEngine) -> AsyncIterator[async_sessionmaker[AsyncSessi
     except ProgrammingError:
         pytest.fail("Ledger tables are missing. Run `make migrate` first.")
     yield async_sessionmaker(engine, expire_on_commit=False)
+
+
+@pytest.fixture
+async def client(db: async_sessionmaker[AsyncSession]) -> AsyncIterator[AsyncClient]:
+    """HTTP client bound to the test database, so API tests hit real rows."""
+
+    async def override_get_session() -> AsyncIterator[AsyncSession]:
+        async with db() as session:
+            yield session
+
+    app.dependency_overrides[get_session] = override_get_session
+    transport = ASGITransport(app=app)
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as http:
+            yield http
+    finally:
+        app.dependency_overrides.clear()

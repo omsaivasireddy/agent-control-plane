@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, ClassVar
 
 from sqlalchemy import (
     CheckConstraint,
@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base
+from app.core.policy import policy_modes_sql_list
 from app.core.states import ActionState, states_sql_list
 
 
@@ -29,11 +30,17 @@ class Action(Base):
     """
 
     __tablename__ = "actions"
+    __mapper_args__: ClassVar[dict[str, Any]] = {"eager_defaults": True}
     __table_args__ = (
         UniqueConstraint(
             "tenant_id", "idempotency_key", name="uq_actions_tenant_idempotency_key"
         ),
         CheckConstraint(f"state IN ({states_sql_list()})", name="state_valid"),
+        CheckConstraint(
+            "policy_mode IS NULL OR policy_mode IN "
+            f"({policy_modes_sql_list()})",
+            name="policy_mode_valid",
+        ),
         Index("ix_actions_tenant_state_created", "tenant_id", "state", "created_at"),
         Index("ix_actions_tenant_created", "tenant_id", "created_at"),
         Index("ix_actions_run_created", "run_id", "created_at"),
@@ -55,6 +62,8 @@ class Action(Base):
     state: Mapped[str] = mapped_column(
         String(20), nullable=False, server_default=ActionState.PENDING.value
     )
+    policy_mode: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    policy_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
