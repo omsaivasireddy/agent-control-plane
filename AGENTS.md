@@ -30,7 +30,9 @@ Build order is fixed by `docs/spec.md`. Do not start a module before the one bef
 6. **Approval binds content.** An approval covers a tool name and the canonical argument digest.
    Recompute the digest server-side with `digest_args`; never trust a digest sent by a client.
 7. **Tenant scope on every query.** Every read and write filters `tenant_id`. UUIDs are not
-   authorization. Only admin endpoints may cross tenants, and they must say so explicitly.
+   authorization. Only admin endpoints and the worker's `claim_next_run` may cross tenants, and
+   they must say so explicitly; the worker never returns a row to a caller. Any other
+   cross-tenant query needs an ADR first.
 8. **No secrets in code.** Configuration comes from `ACP_*` environment variables via
    `app/core/config.py`. Do not read `os.environ` anywhere else.
 9. **No feature without tests.** Every module ships with tests; concurrency and crash behaviour
@@ -75,6 +77,12 @@ workers/  -> services/ -> models/ -> core/
 - Never hold a database transaction open across a network call to a tool handler. Persist the
   intent (`running`), commit, then execute; record the outcome in a new transaction.
 - Assume every worker can die at any point. A row left in `running` is not success.
+- A run is owned through a lease (`locked_by`, `lease_expires_at`), never through an in-memory
+  flag. A worker must verify it still owns the lease before every step and before recording an
+  outcome. Never re-execute a step whose action is `running`; move it to `unknown` and surface
+  it for reconciliation.
+- Advance a run's checkpoint in the same transaction that records the step's outcome. If they
+  can drift, a crash will either replay a step or skip one.
 - Never use `sleep` in tests to create a race. Use `asyncio.gather` with separate sessions.
 
 ## Testing rules
