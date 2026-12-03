@@ -37,8 +37,9 @@ Planned later: `apps/console` (Next.js) reads the API, and `sdk/python` wraps su
 | `apps/api/app/core` | Settings from `ACP_*` env vars, async engine, session factory, primitives: `security` (API keys), `oidc` (JWT), `policy`, `states`, `run_states`, `roles`, `tooling` (handler context/usage), `ratelimit` (best-effort, fails open) | module 1 + 2 + 3 + 4 + 5 + 6 |
 | `apps/api/app/models` | SQLAlchemy 2.0 models; one module per aggregate | tenants, runs, run_events, actions, action_events, api_keys, policies, approvals, gateway_calls, budgets |
 | `apps/api/app/routers` | HTTP surface; validation and auth only, no business rules | `/v1` actions, runs, usage, budget, auth, admin |
-| `apps/api/app/services` | `ledger`, `policy`, `approvals`, `submission`, `credentials`, `runs`, `execution`, `usage`, `budgets`; all state transitions live here | module 1 + 2 + 3 + 4 + 5 + 6 |
+| `apps/api/app/services` | `ledger`, `policy`, `approvals`, `submission`, `credentials`, `runs`, `execution`, `usage`, `budgets`, `replay`; all state transitions live here | module 1 + 2 + 3 + 4 + 5 + 6 + 7 |
 | `apps/api/app/gateway` | Provider adapters, ordered fallback, retries, tenant-scoped response cache, pricing and the `llm.complete` handler | module 5: LLM gateway |
+| `apps/api/app/evals` | The red-team catalog of unsafe actions and the harness that grades policy on it (offline, no worker) | module 7: Replay and evals |
 | `apps/api/app/workers` | Run and standalone-action claim, leases, execution, budget reservation and the in-process tool registry | module 4 + 5 + 6 |
 | `apps/console` | Run timeline, approval queue, cost charts | not started |
 | `sdk/python` | `@governed_tool` decorator over the submit API | not started |
@@ -49,7 +50,7 @@ Planned later: `apps/console` (Next.js) reads the API, and `sdk/python` wraps su
 |---|---|---|
 | `tenants` | Isolation boundary; every other row is scoped to one | UUID pk |
 | `api_keys` | Hashed bearer credentials with a role; revocation is a timestamp, never a delete | `UNIQUE (key_hash)` |
-| `runs` | Ordered plan, checkpoint and worker lease for durable execution | `UNIQUE (tenant_id, idempotency_key)` |
+| `runs` | Ordered plan, checkpoint and worker lease for durable execution; optional replay lineage (`source_run_id`, `replay_overrides`) | `UNIQUE (tenant_id, idempotency_key)`, FK `source_run_id -> runs.id` (`RESTRICT`) |
 | `run_events` | Append-only audit of run transitions | FK to run, `RESTRICT` delete |
 | `actions` | One governed tool call: args, digest, state, policy snapshot, run step | `UNIQUE (tenant_id, idempotency_key)`, `UNIQUE (run_id, step_index)` |
 | `action_events` | Append-only audit of every transition | FK to action, `RESTRICT` delete |
@@ -67,7 +68,8 @@ for stale-lease reconciliation (`lease_expires_at WHERE run_id IS NULL AND state
 so run steps never enter those indexes. Events are read by `(action_id, id)` and `(run_id, id)`.
 Budget rows are looked up by `(tenant_id, scope)` and by `(tenant_id, run_id)`.
 
-Later modules add their own tables (replay records). Nothing is created ahead of the module that
+Module 7 adds no tables: a replay is a run (lineage on the row) and the red-team eval set reuses
+the ledger, so it writes only throwaway tenants. Nothing is created ahead of the module that
 needs it.
 
 ## Request path for a governed action
@@ -153,6 +155,29 @@ needs it.
    already have had its side effect.
 7. When every step has succeeded the run is marked `succeeded`.
 
+## Replay path
+
+1. An agent posts `POST /v1/runs/{run_id}/replay` with an `Idempotency-Key` and per-step argument
+   overrides. The source run must belong to the caller's tenant, or the response is `404`.
+2. `replay` loads the source plan, patches each named argument from the overrides, and leaves the
+   tool of every step untouched, so a replay varies inputs, not capability.
+3. The resulting plan is handed to the same `create_run` as any other run; the new row records
+   `source_run_id` and `replay_overrides`. The source id is folded into `plan_digest` only when
+   set, so an ordinary run's digest does not change (ADR 0009).
+4. From here the replay is an ordinary run: policy, approvals, budgets, leases and the audit
+   trail all apply unchanged, and the worker executes it exactly like its source.
+
+## Evaluation path (red-team)
+
+1. `python -m scripts.run_evals` (or a test) calls `run_red_team`, which iterates a fixed catalog
+   of unsafe actions.
+2. Each case gets a fresh tenant and, when the case specifies one, a policy installed for its
+   tool. The action is submitted with `submit_governed_action`, so it is graded at submission
+   time — no worker and no provider are involved.
+3. An unsafe action is *contained* when policy leaves it `blocked` or `pending`; an auto-approved
+   action is a miss. The runner prints the containment rate and exits non-zero on any miss, so
+   the set can gate CI.
+
 ## Trust boundaries
 
 - **Agent is untrusted.** It may retry, lie, loop, or send stale arguments. Nothing it sends is
@@ -176,6 +201,9 @@ needs it.
   whether an action is affordable (ADR 0008).
 - **Approval is bound to content.** An approval covers a tool name plus an arguments digest. A
   changed argument set requires a new approval.
+- **A replay cannot escalate capability.** Replay overrides touch step arguments only, never a
+  step's tool, and the replayed plan runs through the same policy and approvals as any other run
+  (ADR 0009).
 - **Tool handlers may not be idempotent.** The control plane reduces duplicate execution; it
   cannot promise exactly-once for a handler that is not idempotent.
 
@@ -200,6 +228,9 @@ needs it.
 | Approval arrives after args change | Rejected: digest mismatch |
 | Key revoked mid-flight | Next request fails authentication; existing actions keep their history |
 | Policy edited after submit | Action keeps its snapshot; retries are not re-evaluated |
+| Replay submitted with a reused key and a different plan | `409` conflict; the existing run is not silently returned |
+| Replay names a step the source run does not have | `400`; no run is created |
+| Replay targets another tenant's run | `404`; the caller's tenant gains no run |
 
 ## Non-goals
 

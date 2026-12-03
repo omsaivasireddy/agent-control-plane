@@ -5,10 +5,13 @@ Usage (inside the api container):
     python -m app.cli create-key --tenant acme --name demo-agent --role agent
     python -m app.cli set-policy --tenant acme --tool email.send --mode auto_approve
     python -m app.cli set-budget --tenant acme --limit-micros 1000000 --limit-actions 100
+    python -m app.cli replay-run --tenant acme --run <run-id> --key replay-1 \
+        --override 0='{"prompt": "shorter"}'
 """
 
 import argparse
 import asyncio
+import json
 import uuid
 from decimal import Decimal
 
@@ -22,6 +25,8 @@ from app.models.policy import Policy
 from app.models.tenant import Tenant
 from app.services.budgets import set_tenant_budget
 from app.services.credentials import create_api_key
+from app.services.replay import replay_run
+from app.services.runs import RunIdempotencyConflict, RunNotFound
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -59,6 +64,20 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="maximum number of actions (omit for unlimited)",
+    )
+
+    replay = commands.add_parser(
+        "replay-run", help="re-run a recorded run with new step inputs"
+    )
+    replay.add_argument("--tenant", required=True, help="tenant name or UUID")
+    replay.add_argument("--run", required=True, help="source run UUID to replay")
+    replay.add_argument("--key", required=True, help="idempotency key for the new run")
+    replay.add_argument(
+        "--override",
+        action="append",
+        default=[],
+        metavar="INDEX=JSON",
+        help="patch one step's args, e.g. --override 0='{\"prompt\": \"shorter\"}'",
     )
 
     return parser
@@ -153,6 +172,60 @@ async def _set_budget(
     )
 
 
+def _parse_overrides(items: list[str]) -> dict[int, dict[str, object]]:
+    overrides: dict[int, dict[str, object]] = {}
+    for item in items:
+        index_text, separator, payload = item.partition("=")
+        if not separator:
+            raise SystemExit(f"invalid --override {item!r}; expected INDEX=JSON")
+        try:
+            index = int(index_text)
+        except ValueError as exc:
+            raise SystemExit(f"invalid step index in --override {item!r}") from exc
+        try:
+            args = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"invalid JSON in --override {item!r}: {exc}") from exc
+        if not isinstance(args, dict):
+            raise SystemExit(f"--override {item!r} must be a JSON object")
+        overrides[index] = args
+    return overrides
+
+
+async def _replay_run(
+    tenant_ref: str, run_ref: str, key: str, overrides: dict[int, dict[str, object]]
+) -> None:
+    tenant = await _resolve_tenant(tenant_ref)
+    try:
+        run_id = uuid.UUID(run_ref)
+    except ValueError as exc:
+        raise SystemExit(f"invalid run id: {run_ref}") from exc
+    async with SessionLocal() as session:
+        try:
+            result = await replay_run(
+                session,
+                tenant_id=tenant.id,
+                source_run_id=run_id,
+                idempotency_key=key,
+                actor="cli",
+                overrides=overrides,
+            )
+        except RunNotFound as exc:
+            raise SystemExit(f"run not found for tenant {tenant.name}: {run_id}") from exc
+        except RunIdempotencyConflict as exc:
+            raise SystemExit(f"idempotency key {key!r} already used: {exc}") from exc
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        await session.commit()
+        replay_id, created, total_steps = (
+            result.run.id,
+            result.created,
+            result.run.total_steps,
+        )
+    verb = "created" if created else "returned existing"
+    print(f"{verb} replay {replay_id} of run {run_id} ({total_steps} steps)")
+
+
 async def _dispatch(args: argparse.Namespace) -> None:
     if args.command == "create-tenant":
         await _create_tenant(args.name)
@@ -162,6 +235,10 @@ async def _dispatch(args: argparse.Namespace) -> None:
         await _set_policy(args.tenant, args.tool, args.mode, args.max_amount)
     elif args.command == "set-budget":
         await _set_budget(args.tenant, args.limit_micros, args.limit_actions)
+    elif args.command == "replay-run":
+        await _replay_run(
+            args.tenant, args.run, args.key, _parse_overrides(args.override)
+        )
 
 
 async def _run(args: argparse.Namespace) -> None:

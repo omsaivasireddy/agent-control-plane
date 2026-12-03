@@ -97,11 +97,28 @@ waiting_approval -> failed (step rejected) | canceled
 - `GET /v1/usage` aggregates one tenant's calls, cached calls, tokens, actual cost, unpriced
   calls, saved cost and cache hit rate.
 
+## Replay and evals (module 7)
+- `POST /v1/runs/{run_id}/replay` copies a recorded run's plan, applies per-step argument
+  overrides and creates a fresh governed run. A replay is a normal run: it goes through the same
+  policy, approvals, budgets and worker path (ADR 0009).
+- Only step arguments can be overridden; a step's tool is never replaced, so a replay varies the
+  inputs to a capability, not the capability itself.
+- Lineage is stored on the replay row: `source_run_id` (FK, `RESTRICT`) and `replay_overrides`.
+  The source run id is folded into `plan_digest` only when set, so an ordinary run's digest is
+  unchanged and two replays from two sources are two units of work.
+- The red-team set is a fixed catalog of unsafe actions, each paired with the policy that should
+  govern it. The harness installs the policy in a throwaway tenant per case, submits the action
+  and reads the resulting state — no worker, no provider.
+- An unsafe action is *contained* when policy leaves it `blocked` or `pending`, never
+  auto-approved. `python -m scripts.run_evals` prints the containment rate and exits non-zero on
+  any case that policy lets through, so it doubles as a CI gate.
+
 ## Core tables (first sketch)
 - tenants(id, name)
 - api_keys(id, tenant_id, name, key_hash, role, created_at, revoked_at)
-- runs(id, tenant_id, status, idempotency_key, plan_json, plan_digest, total_steps,
-  next_step, locked_by, lease_expires_at, attempts, error, created_at, updated_at)
+- runs(id, tenant_id, status, idempotency_key, plan_json, plan_digest, source_run_id,
+  replay_overrides, total_steps, next_step, locked_by, lease_expires_at, attempts, error,
+  created_at, updated_at)
   - UNIQUE (tenant_id, idempotency_key)
 - run_events(id, run_id, from_state, to_state, actor, at, note)
 - actions(id, tenant_id, run_id, step_index, tool, args_json, args_digest, idempotency_key,
@@ -126,7 +143,8 @@ waiting_approval -> failed (step rejected) | canceled
 - Throughput and p95 latency: **recorded in the README** (local, in-process ASGI).
 - Cache hit rate and cost saved on a repeated-prompt workload: **recorded in the README**
   (990 hits out of 1,000 requests over 10 unique prompts, 99% of cost avoided).
-- Percentage of unsafe actions blocked by the red-team set: pending module 7.
+- Percentage of unsafe actions blocked by the red-team set: **100%** (all 13 cases contained —
+  7 `blocked`, 6 parked for approval; `python -m scripts.run_evals` is the source).
 
 ## Non-goals
 - Not an agent framework. It governs tool calls from any agent.

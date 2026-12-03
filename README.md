@@ -3,10 +3,11 @@
 A self-hosted, multi-tenant control plane for LLM agents. It sits between an agent and its tools
 and makes tool calls idempotent, policy-checked, approvable and replayable.
 
-> Status: module 6 of 10. The idempotent ledger, policy engine, approvals, `/v1` API with
+> Status: module 7 of 10. The idempotent ledger, policy engine, approvals, `/v1` API with
 > API-key and OIDC auth, durable runs that resume after a worker crash, the LLM gateway
-> (provider fallback, retries, tenant-scoped cache, token/cost metering), and per-tenant and
-> per-run budgets work end to end. Replay and the console are next.
+> (provider fallback, retries, tenant-scoped cache, token/cost metering), per-tenant and
+> per-run budgets, and run replay with a red-team policy eval set work end to end. The console
+> and SDK are next.
 
 ## What works today
 - `POST /v1/actions` with an `Idempotency-Key`: concurrent duplicates create exactly one action.
@@ -29,6 +30,12 @@ and makes tool calls idempotent, policy-checked, approvable and replayable.
   executed. `GET`/`PUT /v1/budget` configure the tenant ceiling.
 - Optional submission rate limiting over Redis (`ACP_RATE_LIMIT_ENABLED`), off by default and
   failing open when Redis is unavailable.
+- Replay: `POST /v1/runs/{id}/replay` re-runs a recorded run with per-step argument overrides as
+  a fresh governed run, keeping its lineage (`source_run_id`). Only arguments change, never a
+  step's tool, so a replay cannot smuggle in a new capability.
+- A red-team eval set of unsafe actions graded against policy
+  (`python -m scripts.run_evals`): every case is contained, and the command exits non-zero if any
+  is auto-approved, so it works as a CI gate.
 
 ## Why
 Agents retry, loop and act without oversight. A retry can send an email twice or issue a refund
@@ -181,9 +188,36 @@ Submission rate limiting is separate and best-effort. Enable it with
 `ACP_RATE_LIMIT_WINDOW_SECONDS`) and a Redis outage fails open, returning `429` with `Retry-After`
 only while the window is exhausted.
 
+### Replay and evals
+
+Re-run a recorded run against new inputs. Only a step's arguments change; its tool never does:
+
+```bash
+curl -X POST localhost:8000/v1/runs/$RUN_ID/replay \
+  -H "Authorization: Bearer $ACP_KEY" \
+  -H "Idempotency-Key: replay-1" \
+  -H "Content-Type: application/json" \
+  -d '{"overrides":[{"index":0,"args":{"prompt":"Try the shorter prompt."}}]}'
+```
+
+A replay is a normal run: same policy, approvals, budgets and worker. It carries `source_run_id`
+and `replay_overrides`, so a replay is fully auditable. Overrides patch named arguments and leave
+the rest as they were; a reused key with a different plan is a `409`, an out-of-range step is a
+`400`, and another tenant's run is a `404`.
+
+The red-team set grades policy on a fixed catalog of unsafe actions. Each case is submitted in a
+throwaway tenant with the policy that should govern it, so it needs no worker and no provider:
+
+```bash
+cd apps/api && python -m scripts.run_evals
+```
+
+An unsafe action is *contained* when policy leaves it `blocked` or waiting for approval. The
+command prints the containment rate and exits non-zero on any case policy lets through.
+
 ## Layout
 ```
-apps/api      FastAPI service and worker: ledger, policy, approvals, durable runs, gateway, budgets
+apps/api      FastAPI service and worker: ledger, policy, approvals, durable runs, gateway, budgets, replay, evals
 apps/console  Next.js console (not started)
 sdk/python    Python SDK (not started)
 docs          spec, architecture and decision records
@@ -214,6 +248,7 @@ cd apps/api && python -m scripts.bench_gateway
 | 50 parallel submits, same idempotency key | 1 created, 49 replayed, exactly 1 row |
 | 20-step run through the worker | 0.89 s total, 22.5 steps/s, status `succeeded` |
 | 1,000 gateway requests over 10 unique prompts | 99% cache hit rate, 100 µUSD actual vs 10,000 µUSD uncached, 99% saved, 896 req/s |
+| Red-team eval set (`python -m scripts.run_evals`) | 13 of 13 unsafe actions contained (100%): 7 `blocked`, 6 awaiting approval |
 
 Crash behaviour is asserted by tests rather than timed: a crash between steps resumes at
 `next_step` with zero replayed steps, and a crash during a handler marks the step `unknown`

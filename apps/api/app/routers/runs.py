@@ -18,12 +18,14 @@ from app.routers.pagination import decode_cursor, encode_cursor
 from app.schemas import (
     BudgetOut,
     CreateRunRequest,
+    ReplayRunRequest,
     RunDetail,
     RunList,
     RunStepOut,
     RunSummary,
 )
 from app.services.budgets import SCOPE_RUN, get_run_budget, view_of
+from app.services.replay import replay_run
 from app.services.runs import (
     InvalidRunTransition,
     RunIdempotencyConflict,
@@ -81,6 +83,56 @@ async def create_run_endpoint(
     return await _run_detail(session, result.run)
 
 
+@router.post(
+    "/runs/{run_id}/replay",
+    status_code=status.HTTP_201_CREATED,
+    response_model=RunDetail,
+)
+async def replay_run_endpoint(
+    run_id: uuid.UUID,
+    payload: ReplayRunRequest,
+    response: Response,
+    session: SessionDep,
+    principal: Submitter,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> RunDetail:
+    """Re-run a recorded run with new step inputs, as a fresh governed run."""
+    if not idempotency_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Idempotency-Key header is required",
+        )
+    await enforce_rate_limit(principal.tenant_id)
+    overrides = {override.index: override.args for override in payload.overrides}
+    try:
+        result = await replay_run(
+            session,
+            tenant_id=principal.tenant_id,
+            source_run_id=run_id,
+            idempotency_key=idempotency_key,
+            actor=principal.label,
+            overrides=overrides,
+            limit_micros=payload.budget.limit_micros if payload.budget else None,
+            limit_actions=payload.budget.limit_actions if payload.budget else None,
+        )
+    except RunNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="run not found"
+        ) from exc
+    except RunIdempotencyConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    await session.commit()
+    response.status_code = (
+        status.HTTP_201_CREATED if result.created else status.HTTP_200_OK
+    )
+    return await _run_detail(session, result.run)
+
+
 @router.get("/runs", response_model=RunList)
 async def list_runs(
     session: SessionDep,
@@ -98,6 +150,7 @@ async def list_runs(
                 Run.status,
                 Run.next_step,
                 Run.total_steps,
+                Run.source_run_id,
                 Run.error,
                 Run.created_at,
                 Run.updated_at,

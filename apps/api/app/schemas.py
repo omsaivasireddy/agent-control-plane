@@ -75,6 +75,16 @@ class CreateRunRequest(BaseModel):
     budget: RunBudgetIn | None = None
 
 
+class ReplayStepOverride(BaseModel):
+    index: int = Field(ge=0)
+    args: dict[str, Any] = Field(default_factory=dict)
+
+
+class ReplayRunRequest(BaseModel):
+    overrides: list[ReplayStepOverride] = Field(default_factory=list)
+    budget: RunBudgetIn | None = None
+
+
 class RunStepOut(BaseModel):
     index: int
     tool: str
@@ -90,6 +100,7 @@ class RunSummary(BaseModel):
     status: str
     next_step: int
     total_steps: int
+    source_run_id: uuid.UUID | None = None
     error: str | None
     created_at: datetime
     updated_at: datetime

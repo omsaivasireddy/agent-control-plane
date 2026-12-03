@@ -56,6 +56,12 @@ class Run(Base):
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )
     plan_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("runs.id", ondelete="RESTRICT"), nullable=True
+    )
+    replay_overrides: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True
+    )
     total_steps: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("0")
     )

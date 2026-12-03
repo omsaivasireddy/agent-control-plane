@@ -86,11 +86,13 @@ def _plan_document(
     plan: Sequence[Mapping[str, Any]],
     limit_micros: int | None,
     limit_actions: int | None,
+    source_run_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
-    """The identity of a run for idempotency: the steps plus any attached budget.
+    """The identity of a run for idempotency: the steps plus any attached budget or lineage.
 
     The budget is included only when one is set, so runs without a budget keep the digest they
-    had before budgets existed and their replays stay idempotent.
+    had before budgets existed and their replays stay idempotent. The source run is included
+    only for replays, so replaying the same plan from two different runs is two units of work.
     """
     document: dict[str, Any] = {"steps": list(plan)}
     if limit_micros is not None or limit_actions is not None:
@@ -98,6 +100,8 @@ def _plan_document(
             "limit_micros": limit_micros,
             "limit_actions": limit_actions,
         }
+    if source_run_id is not None:
+        document["replay_of"] = str(source_run_id)
     return document
 
 
@@ -110,16 +114,21 @@ async def create_run(
     actor: str,
     limit_micros: int | None = None,
     limit_actions: int | None = None,
+    source_run_id: uuid.UUID | None = None,
+    replay_overrides: dict[str, Any] | None = None,
 ) -> CreateRunResult:
     """Insert a run once per (tenant, idempotency key), like the action ledger.
 
     A reused key with a different plan is a conflict: the caller asked for a run that was
     never accepted, and quietly returning the old plan would hide that. An optional run budget
-    is part of the plan's identity, so reusing a key with a different budget is a conflict too.
+    and a replay's source run are part of the plan's identity, so reusing a key with a
+    different budget or a different source is a conflict too.
     """
     _plan_idempotency_key(idempotency_key)
     plan = build_plan(steps)
-    digest = digest_args(_plan_document(plan, limit_micros, limit_actions))
+    digest = digest_args(
+        _plan_document(plan, limit_micros, limit_actions, source_run_id)
+    )
 
     statement = (
         pg_insert(Run)
@@ -130,6 +139,8 @@ async def create_run(
             idempotency_key=idempotency_key,
             plan_json=plan,
             plan_digest=digest,
+            source_run_id=source_run_id,
+            replay_overrides=replay_overrides,
             total_steps=len(plan),
             next_step=0,
         )
