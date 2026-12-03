@@ -41,5 +41,23 @@ services:
       redis:
         condition: service_healthy
 
+  worker:
+    build: ./apps/api
+    # Opt-in: `make worker`. Keeping it out of the default stack means the test suite can
+    # truncate tables without a background worker holding row locks.
+    profiles: ["worker"]
+    command: python -m app.workers.runner
+    environment:
+      ACP_DATABASE_URL: postgresql+asyncpg://acp:acp@postgres:5432/acp
+      ACP_REDIS_URL: redis://redis:6379/0
+      ACP_WORKER_ID: worker-1
+    volumes:
+      - ./apps/api:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
 volumes:
   pgdata:

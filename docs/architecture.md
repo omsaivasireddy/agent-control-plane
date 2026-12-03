@@ -13,29 +13,26 @@ control plane executes or rejects it.
 agent / SDK
     |
     v
-apps/api  (FastAPI)
-    |  routers: /v1 actions, auth, admin (API keys)
-    |  services: submission -> ledger + policy + approvals; credentials
-    v
-Postgres  (source of truth)          Redis  (rate limits, caches only)
+apps/api  (FastAPI)  ------>  Postgres  (source of truth)  <------  workers/ (durable runs)
+    |  routers: /v1 actions, runs, auth, admin                claim runs, execute steps
+    |  services: submission -> ledger + policy + approvals
     |
-    v
-tool handlers (HTTP, internal services, MCP)
+    +--> tool handlers (HTTP, internal services, MCP)   [module 5: the gateway]
 ```
 
-Planned later: `workers/` executes durable runs and reconciles `unknown` actions, the gateway
-calls tool handlers, `apps/console` (Next.js) reads the API, and `sdk/python` wraps submission
-in a `@governed_tool` decorator.
+Planned later: the gateway calls real tool transports with retries and cost metering,
+`apps/console` (Next.js) reads the API, and `sdk/python` wraps submission in a
+`@governed_tool` decorator.
 
 ## Components
 
 | Path | Responsibility | Status |
 |---|---|---|
-| `apps/api/app/core` | Settings from `ACP_*` env vars, async engine, session factory, primitives: `security` (API keys), `oidc` (JWT), `policy`, `states`, `roles` | module 1 + 2 + 3 |
-| `apps/api/app/models` | SQLAlchemy 2.0 models; one module per aggregate | tenants, runs, actions, action_events, api_keys, policies, approvals |
-| `apps/api/app/routers` | HTTP surface; validation and auth only, no business rules | `/v1` actions, auth, admin |
-| `apps/api/app/services` | `ledger`, `policy`, `approvals`, `submission`, `credentials`; all state transitions live here | module 1 + 2 + 3 |
-| `apps/api/app/workers` | Durable run execution and reconciliation of `unknown` actions | scaffolded (empty) |
+| `apps/api/app/core` | Settings from `ACP_*` env vars, async engine, session factory, primitives: `security` (API keys), `oidc` (JWT), `policy`, `states`, `run_states`, `roles` | module 1 + 2 + 3 + 4 |
+| `apps/api/app/models` | SQLAlchemy 2.0 models; one module per aggregate | tenants, runs, run_events, actions, action_events, api_keys, policies, approvals |
+| `apps/api/app/routers` | HTTP surface; validation and auth only, no business rules | `/v1` actions, runs, auth, admin |
+| `apps/api/app/services` | `ledger`, `policy`, `approvals`, `submission`, `credentials`, `runs`, `execution`; all state transitions live here | module 1 + 2 + 3 + 4 |
+| `apps/api/app/workers` | Run claim, leases, step execution and tool registry | module 4: durable runs |
 | `apps/console` | Run timeline, approval queue, cost charts | not started |
 | `sdk/python` | `@governed_tool` decorator over the submit API | not started |
 
@@ -45,16 +42,17 @@ in a `@governed_tool` decorator.
 |---|---|---|
 | `tenants` | Isolation boundary; every other row is scoped to one | UUID pk |
 | `api_keys` | Hashed bearer credentials with a role; revocation is a timestamp, never a delete | `UNIQUE (key_hash)` |
-| `runs` | Groups actions into one agent run; durable execution is module 4 | FK to tenant |
-| `actions` | One governed tool call: args, digest, state, policy snapshot | `UNIQUE (tenant_id, idempotency_key)` |
+| `runs` | Ordered plan, checkpoint and worker lease for durable execution | `UNIQUE (tenant_id, idempotency_key)` |
+| `run_events` | Append-only audit of run transitions | FK to run, `RESTRICT` delete |
+| `actions` | One governed tool call: args, digest, state, policy snapshot, run step | `UNIQUE (tenant_id, idempotency_key)`, `UNIQUE (run_id, step_index)` |
 | `action_events` | Append-only audit of every transition | FK to action, `RESTRICT` delete |
 | `policies` | Per-tool mode and spend cap; `tool='*'` is the default | `UNIQUE (tenant_id, tool)` |
 | `approvals` | One decision per action, bound to the args digest | `UNIQUE (action_id)` |
 
 Indexes exist for the read paths that matter: the approval queue
 (`tenant_id, state, created_at`), a tenant's recent actions (`tenant_id, created_at`), a run
-timeline (`run_id, created_at`), and decisions per tenant (`tenant_id, at`). Events are read by
-`(action_id, id)`.
+timeline (`run_id, created_at`), decisions per tenant (`tenant_id, at`), and the worker's claim
+(`status, created_at`). Events are read by `(action_id, id)` and `(run_id, id)`.
 
 Later modules add their own tables (budgets, replay records, gateway usage). Nothing is created
 ahead of the module that needs it.
@@ -74,7 +72,24 @@ ahead of the module that needs it.
 6. An approver or admin decides with the digest they reviewed. A changed payload fails the
    digest check.
 7. Every transition is appended to `action_events` inside the same transaction as the state
-   change. Execution and results arrive with the gateway (module 5).
+   change. Approved actions are executed by the run worker; the gateway (module 5) adds real
+   tool transports, retries and metering.
+
+## Run execution path
+
+1. An agent submits an ordered plan to `POST /v1/runs` with an `Idempotency-Key`. The plan is
+   frozen as JSONB; a duplicate key returns the existing run.
+2. The worker claims a due run with `FOR UPDATE SKIP LOCKED` and takes a lease (ADR 0005).
+3. For step `i`, it submits a normal governed action with key `run:{run_id}:{i}`. Policy and
+   approvals therefore apply per step, and a retry returns the existing action.
+4. A step that needs approval parks the run in `waiting_approval`. Approving the action moves
+   the run back to `running` and clears its lease, so the worker picks it up again.
+5. An approved step is committed as `running`, the handler is called with no transaction open,
+   and the outcome plus the `next_step` checkpoint are recorded in one transaction.
+6. If the worker dies, its lease expires and another worker resumes at `next_step`. A step whose
+   action is still `running` becomes `unknown` and is not replayed, because the handler may
+   already have had its side effect.
+7. When every step has succeeded the run is marked `succeeded`.
 
 ## Trust boundaries
 
@@ -85,6 +100,8 @@ ahead of the module that needs it.
   the old one in the same transaction.
 - **OIDC claims are trusted only after verification.** Signature, issuer, audience, expiry and
   `sub` are checked; `tenant_id` and `role` must parse to a known tenant UUID and role.
+- **The worker is system code, not a caller.** Its claim query is the only cross-tenant read
+  (ADR 0005). It never serves HTTP, and everything after the claim is tenant-scoped by the run.
 - **Postgres is authoritative.** If Redis is lost, correctness must be unaffected. Redis is for
   rate limits, caches and singleflight hints only (see ADR 0001).
 - **Approval is bound to content.** An approval covers a tool name plus an arguments digest. A
@@ -99,6 +116,9 @@ ahead of the module that needs it.
 | Agent retries a submit | Same action returned; one execution at most |
 | API crashes mid-transaction | Transaction rolls back; no partial state |
 | Worker dies while running | Action stays `running`, then is reconciled to `unknown` and surfaced |
+| Worker dies between steps | Lease expires; another worker resumes at `next_step`; completed steps are not replayed |
+| Worker dies during a handler | Action and run become `unknown`; the handler is not replayed automatically |
+| Worker loses its lease mid-handler | It records the action outcome but does not advance the checkpoint |
 | Redis unavailable | Rate limiting degrades; correctness is unaffected |
 | Approval arrives after args change | Rejected: digest mismatch |
 | Key revoked mid-flight | Next request fails authentication; existing actions keep their history |

@@ -15,7 +15,9 @@ from app.core.config import settings
 from app.core.db import get_session
 from app.main import app
 
-_TABLES = "action_events, approvals, actions, policies, api_keys, runs, tenants"
+_TABLES = (
+    "run_events, action_events, approvals, actions, policies, api_keys, runs, tenants"
+)
 
 
 @pytest.fixture

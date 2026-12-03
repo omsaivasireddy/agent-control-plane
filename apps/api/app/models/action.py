@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -44,6 +45,15 @@ class Action(Base):
         Index("ix_actions_tenant_state_created", "tenant_id", "state", "created_at"),
         Index("ix_actions_tenant_created", "tenant_id", "created_at"),
         Index("ix_actions_run_created", "run_id", "created_at"),
+        Index(
+            "uq_actions_run_step",
+            "run_id",
+            "step_index",
+            unique=True,
+            postgresql_where=text(
+                "run_id IS NOT NULL AND step_index IS NOT NULL"
+            ),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -53,6 +63,7 @@ class Action(Base):
     run_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("runs.id", ondelete="RESTRICT"), nullable=True
     )
+    step_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tool: Mapped[str] = mapped_column(String(200), nullable=False)
     args: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")

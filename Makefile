@@ -1,7 +1,10 @@
-.PHONY: up down test migrate lint
+.PHONY: up down worker test migrate lint
 
 up:
-	docker compose up --build
+	docker compose up --build -d
+
+worker:
+	docker compose --profile worker up -d --build worker
 
 down:
 	docker compose down

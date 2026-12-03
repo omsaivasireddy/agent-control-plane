@@ -84,6 +84,8 @@ workers/  -> services/ -> models/ -> core/
 - Advance a run's checkpoint in the same transaction that records the step's outcome. If they
   can drift, a crash will either replay a step or skip one.
 - Never use `sleep` in tests to create a race. Use `asyncio.gather` with separate sessions.
+- Crash tests simulate death with an exception or by expiring `lease_expires_at` directly;
+  they never wait for a real timeout.
 
 ## Testing rules
 
@@ -135,10 +137,20 @@ workers/  -> services/ -> models/ -> core/
 ## Commands
 
 ```bash
-make up        # postgres (pgvector), redis, api
+make up        # postgres (pgvector), redis and api
+make worker    # run worker (separate terminal; needed for durable runs)
 make migrate   # alembic upgrade head in the api container
 make test      # pytest; needs Postgres running and migrated
 make lint      # ruff
+```
+
+Do not run the test suite while the worker is up: the suite truncates tables, and a worker
+holding row locks will block it. `make up` does not start the worker for this reason.
+
+Process every due run once (useful without the worker service):
+
+```bash
+docker compose exec api python -m app.workers.runner --once
 ```
 
 Bootstrap data with the CLI (inside the api container):

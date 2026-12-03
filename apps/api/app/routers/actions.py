@@ -1,7 +1,4 @@
-import base64
-import binascii
 import uuid
-from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
@@ -13,6 +10,7 @@ from app.core.roles import Role
 from app.core.security import Principal, require_roles
 from app.core.states import ActionState
 from app.models.action import Action
+from app.routers.pagination import decode_cursor, encode_cursor
 from app.schemas import (
     ActionDetail,
     ActionList,
@@ -87,7 +85,7 @@ async def list_actions(
     if run_id is not None:
         statement = statement.where(Action.run_id == run_id)
     if cursor is not None:
-        created_at, action_id = _decode_cursor(cursor)
+        created_at, action_id = decode_cursor(cursor)
         statement = statement.where(
             tuple_(Action.created_at, Action.id) < tuple_(created_at, action_id)
         )
@@ -96,7 +94,11 @@ async def list_actions(
     ).limit(limit + 1)
 
     rows = list((await session.scalars(statement)).all())
-    next_cursor = _encode_cursor(rows[limit - 1]) if len(rows) > limit else None
+    next_cursor = (
+        encode_cursor(rows[limit - 1].created_at, rows[limit - 1].id)
+        if len(rows) > limit
+        else None
+    )
     return ActionList(
         items=[ActionSummary.model_validate(row) for row in rows[:limit]],
         next_cursor=next_cursor,
@@ -171,19 +173,3 @@ async def _decide(
 
     await session.commit()
     return action
-
-
-def _encode_cursor(action: Action) -> str:
-    raw = f"{action.created_at.isoformat()}|{action.id}"
-    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
-
-
-def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
-    try:
-        raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
-        created_at, action_id = raw.split("|", 1)
-        return datetime.fromisoformat(created_at), uuid.UUID(action_id)
-    except (binascii.Error, UnicodeError, ValueError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="invalid cursor"
-        ) from exc

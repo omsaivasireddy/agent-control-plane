@@ -3,7 +3,7 @@
 ## Pitch
 Agents are risky in production because they retry, loop, overspend and act without oversight.
 Agent Control Plane is a self-hosted, multi-tenant service that makes agent tool calls
-exactly-once, budgeted, approvable and replayable.
+idempotent, policy-checked, approvable and replayable.
 
 ## Rules for every change (read this before writing code)
 1. Every state change happens inside one database transaction.
@@ -54,27 +54,55 @@ so the API cannot exist without it.
 pending -> approved -> running -> succeeded | failed
 pending -> rejected
 pending -> blocked (policy)
-running -> unknown (worker died; needs reconciliation)
+running -> unknown (worker died; a late result or reconciliation can settle it)
+unknown -> succeeded | failed (late result or explicit reconciliation)
+
+## Run state machine
+pending -> running -> succeeded
+pending -> running -> waiting_approval -> running
+pending -> running -> failed | blocked | unknown
+pending -> canceled
+waiting_approval -> failed (step rejected) | canceled
+
+## Durable execution
+- A run is an ordered plan stored as JSONB on the row. Each step becomes a normal action, so
+  policy, approvals and the audit trail apply unchanged.
+- The step's idempotency key is deterministic (`run:{run_id}:{index}`). Re-submitting after a
+  crash returns the existing action instead of creating a second one.
+- `next_step` advances in the same transaction that records the step's outcome. A crash can
+  neither replay a completed step nor skip an unstarted one.
+- Workers own a run through a lease (`locked_by`, `lease_expires_at`). A dead worker stops
+  renewing; another worker claims the run when the lease expires.
+- A step left `running` means the handler may already have run. The action and run become
+  `unknown`; they are never replayed automatically.
+- Handlers are registered in-process. The gateway (module 5) adds real tool transports, retries
+  and cost metering on top of this seam.
 
 ## Core tables (first sketch)
 - tenants(id, name)
 - api_keys(id, tenant_id, name, key_hash, role, created_at, revoked_at)
-- runs(id, tenant_id, status, created_at, updated_at)
-- actions(id, tenant_id, run_id, tool, args_json, args_digest, idempotency_key,
+- runs(id, tenant_id, status, idempotency_key, plan_json, plan_digest, total_steps,
+  next_step, locked_by, lease_expires_at, attempts, error, created_at, updated_at)
+  - UNIQUE (tenant_id, idempotency_key)
+- run_events(id, run_id, from_state, to_state, actor, at, note)
+- actions(id, tenant_id, run_id, step_index, tool, args_json, args_digest, idempotency_key,
   state, policy_mode, policy_reason, result_json, error, created_at, updated_at)
   - UNIQUE (tenant_id, idempotency_key)
+  - UNIQUE (run_id, step_index) where both are not null
 - action_events(id, action_id, from_state, to_state, actor, at, note)
 - approvals(id, tenant_id, action_id, args_digest, decided_by, decision, note, at)
   - UNIQUE (action_id)
 - policies(id, tenant_id, tool, mode, max_amount, rules_json)
   - UNIQUE (tenant_id, tool)
 
-## Measured results to record (for the README and resume)
-- Duplicates executed across N parallel duplicate submits (target 0)
-- Runs recovered after worker kills
-- Throughput and p95 latency (Locust)
-- Cache hit rate and cost saved on a repeated-prompt workload
-- Percentage of unsafe actions blocked by the red-team set
+## Measured results (for the README and resume)
+- Duplicates executed across N parallel duplicate submits: **0** (50 parallel submits create
+  1 row, recorded in the README).
+- Runs recovered after worker kills: **asserted by tests** (crash between steps resumes at the
+  checkpoint with zero replays; crash during a handler yields `unknown`, no replay).
+- Throughput and p95 latency: **recorded in the README** (local, in-process ASGI).
+- Cache hit rate and cost saved on a repeated-prompt workload: pending module 5.
+- Percentage of unsafe actions blocked by the red-team set: pending module 7.
 
 ## Non-goals
 - Not an agent framework. It governs tool calls from any agent.

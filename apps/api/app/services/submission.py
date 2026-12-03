@@ -25,6 +25,7 @@ async def submit_governed_action(
     idempotency_key: str,
     actor: str,
     run_id: uuid.UUID | None = None,
+    step_index: int | None = None,
 ) -> SubmitResult:
     result = await submit_action(
         session,
@@ -34,6 +35,7 @@ async def submit_governed_action(
         idempotency_key=idempotency_key,
         actor=actor,
         run_id=run_id,
+        step_index=step_index,
     )
     if not result.created:
         # The original decision stands; policy is not re-evaluated for a retry.

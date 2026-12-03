@@ -43,6 +43,44 @@ class ActionList(BaseModel):
     next_cursor: str | None
 
 
+class RunStepIn(BaseModel):
+    tool: str = Field(min_length=1, max_length=200)
+    args: dict[str, Any] = Field(default_factory=dict)
+
+
+class CreateRunRequest(BaseModel):
+    steps: list[RunStepIn] = Field(min_length=1, max_length=50)
+
+
+class RunStepOut(BaseModel):
+    index: int
+    tool: str
+    args_digest: str
+    state: str | None
+    action_id: uuid.UUID | None
+
+
+class RunSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    status: str
+    next_step: int
+    total_steps: int
+    error: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class RunDetail(RunSummary):
+    steps: list[RunStepOut]
+
+
+class RunList(BaseModel):
+    items: list[RunSummary]
+    next_cursor: str | None
+
+
 class PrincipalOut(BaseModel):
     tenant_id: uuid.UUID
     api_key_id: uuid.UUID | None

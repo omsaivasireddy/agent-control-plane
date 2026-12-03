@@ -6,6 +6,7 @@ from app.models.api_key import ApiKey
 from app.models.approval import Approval
 from app.models.policy import Policy
 from app.models.run import Run
+from app.models.run_event import RunEvent
 from app.models.tenant import Tenant
 
 __all__ = [
@@ -15,5 +16,6 @@ __all__ = [
     "Approval",
     "Policy",
     "Run",
+    "RunEvent",
     "Tenant",
 ]

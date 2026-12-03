@@ -19,8 +19,8 @@ class ActionState(StrEnum):
     UNKNOWN = "unknown"
 
 
-# Mirrors the state machine in docs/spec.md. Unknown is terminal until the reconciliation
-# worker in module 3 defines how it is resolved.
+# Mirrors the state machine in docs/spec.md. Unknown is recoverable: a late result from a
+# worker whose lease expired can still settle the action, and reconciliation can resolve it.
 ALLOWED_TRANSITIONS: dict[ActionState, frozenset[ActionState]] = {
     ActionState.PENDING: frozenset(
         {ActionState.APPROVED, ActionState.REJECTED, ActionState.BLOCKED}
@@ -33,7 +33,7 @@ ALLOWED_TRANSITIONS: dict[ActionState, frozenset[ActionState]] = {
     ActionState.FAILED: frozenset(),
     ActionState.REJECTED: frozenset(),
     ActionState.BLOCKED: frozenset(),
-    ActionState.UNKNOWN: frozenset(),
+    ActionState.UNKNOWN: frozenset({ActionState.SUCCEEDED, ActionState.FAILED}),
 }
 
 STATE_VALUES: tuple[str, ...] = tuple(state.value for state in ActionState)

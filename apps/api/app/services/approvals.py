@@ -9,6 +9,7 @@ from app.core.states import ActionState
 from app.models.action import Action
 from app.models.approval import Approval
 from app.services.ledger import ActionNotFound, transition_action
+from app.services.runs import release_waiting_run
 
 
 class ApprovalDigestMismatch(Exception):
@@ -69,5 +70,14 @@ async def decide_action(
             note=note,
         )
     )
+    if action.run_id is not None:
+        await release_waiting_run(
+            session,
+            tenant_id=tenant_id,
+            run_id=action.run_id,
+            approved=target is ActionState.APPROVED,
+            actor=decided_by,
+            note=note,
+        )
     await session.flush()
     return action

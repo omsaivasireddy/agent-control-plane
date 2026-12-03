@@ -62,6 +62,7 @@ async def submit_action(
     idempotency_key: str,
     actor: str = "agent",
     run_id: uuid.UUID | None = None,
+    step_index: int | None = None,
 ) -> SubmitResult:
     """Insert an action exactly once per (tenant, idempotency key).
 
@@ -80,6 +81,7 @@ async def submit_action(
             id=uuid.uuid4(),
             tenant_id=tenant_id,
             run_id=run_id,
+            step_index=step_index,
             tool=tool,
             args=payload,
             args_digest=digest,
