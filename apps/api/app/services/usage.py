@@ -38,7 +38,12 @@ async def record_gateway_usage(
     action_id: uuid.UUID,
     run_id: uuid.UUID | None,
     usage: ToolUsage,
-) -> None:
+) -> bool:
+    """Insert one usage row. Returns ``True`` only when the row was new.
+
+    The return value is what makes budget billing safe: a late duplicate result loses the
+    ``ON CONFLICT`` race, so it must not add cost to the tenant or run counters a second time.
+    """
     statement = (
         pg_insert(GatewayCall)
         .values(
@@ -56,8 +61,10 @@ async def record_gateway_usage(
             latency_ms=usage.latency_ms,
         )
         .on_conflict_do_nothing(index_elements=["action_id"])
+        .returning(GatewayCall.id)
     )
-    await session.execute(statement)
+    inserted_id = (await session.execute(statement)).scalar_one_or_none()
+    return inserted_id is not None
 
 
 async def summarize_usage(

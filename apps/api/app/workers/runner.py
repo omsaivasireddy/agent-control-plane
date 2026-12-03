@@ -31,6 +31,11 @@ from app.core.run_states import RunState
 from app.core.states import ActionState
 from app.core.tooling import ToolContext
 from app.gateway.runtime import close_gateway
+from app.services.budgets import (
+    BudgetExceeded,
+    record_budget_cost,
+    reserve_budget_action,
+)
 from app.services.execution import (
     begin_action_execution,
     claim_next_action,
@@ -246,17 +251,40 @@ async def advance_run(
         # The handler runs with no transaction and no row lock held.
         try:
             async with session_factory() as session:
-                if (
-                    await renew_run_lease(
+                run = await renew_run_lease(
+                    session,
+                    tenant_id=tenant_id,
+                    run_id=run_id,
+                    worker_id=worker_id,
+                    lease_seconds=settings.worker_lease_seconds,
+                )
+                if run is None:
+                    return LOST
+                try:
+                    await reserve_budget_action(
+                        session, tenant_id=tenant_id, run_id=run_id
+                    )
+                except BudgetExceeded as exc:
+                    # Budgets are a hard gate between approval and execution: the step is
+                    # blocked and the run stops, so an exhausted budget never starts a call.
+                    await transition_action(
                         session,
                         tenant_id=tenant_id,
-                        run_id=run_id,
-                        worker_id=worker_id,
-                        lease_seconds=settings.worker_lease_seconds,
+                        action_id=action_id,
+                        to_state=ActionState.BLOCKED,
+                        actor="budget",
+                        note=str(exc),
                     )
-                    is None
-                ):
-                    return LOST
+                    await finish_run(
+                        session,
+                        run=run,
+                        to_state=RunState.BLOCKED,
+                        actor=actor,
+                        note=f"step {index} blocked by budget",
+                        error=str(exc),
+                    )
+                    await session.commit()
+                    return BLOCKED
                 await begin_action_execution(
                     session,
                     tenant_id=tenant_id,
@@ -299,13 +327,22 @@ async def advance_run(
                 actor=actor,
             )
             if tool_result is not None and tool_result.usage is not None:
-                await record_gateway_usage(
+                billed = await record_gateway_usage(
                     session,
                     tenant_id=tenant_id,
                     action_id=action_id,
                     run_id=run_id,
                     usage=tool_result.usage,
                 )
+                if billed:
+                    # Bill the budget only for a newly inserted usage row, so a late duplicate
+                    # result cannot charge the tenant or the run twice.
+                    await record_budget_cost(
+                        session,
+                        tenant_id=tenant_id,
+                        run_id=run_id,
+                        cost_micros=tool_result.usage.cost_micros,
+                    )
             if run is not None and run.next_step == index:
                 if error is None:
                     run.next_step = index + 1
@@ -381,13 +418,20 @@ async def execute_action(
             actor=actor,
         )
         if tool_result is not None and tool_result.usage is not None:
-            await record_gateway_usage(
+            billed = await record_gateway_usage(
                 session,
                 tenant_id=tenant_id,
                 action_id=action_id,
                 run_id=None,
                 usage=tool_result.usage,
             )
+            if billed:
+                await record_budget_cost(
+                    session,
+                    tenant_id=tenant_id,
+                    run_id=None,
+                    cost_micros=tool_result.usage.cost_micros,
+                )
         await session.commit()
 
     return FAILED if error is not None else SUCCEEDED

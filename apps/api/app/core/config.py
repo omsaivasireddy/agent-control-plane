@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     gateway_cache_enabled: bool = True
     gateway_cache_ttl_seconds: int = Field(default=300, ge=1)
 
+    # Submission rate limiting. Disabled by default; when enabled it uses Redis and fails open.
+    rate_limit_enabled: bool = False
+    rate_limit_requests: int = Field(default=600, ge=1)
+    rate_limit_window_seconds: int = Field(default=60, ge=1)
+
     @model_validator(mode="after")
     def _lease_outlives_handlers(self) -> "Settings":
         if self.tool_timeout_seconds <= 0:

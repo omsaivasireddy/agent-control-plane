@@ -54,6 +54,7 @@ so the API cannot exist without it.
 pending -> approved -> running -> succeeded | failed
 pending -> rejected
 pending -> blocked (policy)
+approved -> blocked (budget exhausted before execution)
 running -> unknown (worker died; a late result or reconciliation can settle it)
 unknown -> succeeded | failed (late result or explicit reconciliation)
 

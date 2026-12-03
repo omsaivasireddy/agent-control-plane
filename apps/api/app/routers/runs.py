@@ -8,6 +8,7 @@ from sqlalchemy.orm import load_only
 
 from app.core.db import get_session
 from app.core.digest import digest_args
+from app.core.ratelimit import enforce_rate_limit
 from app.core.roles import Role
 from app.core.run_states import RunState
 from app.core.security import Principal, require_roles
@@ -15,12 +16,14 @@ from app.models.action import Action
 from app.models.run import Run
 from app.routers.pagination import decode_cursor, encode_cursor
 from app.schemas import (
+    BudgetOut,
     CreateRunRequest,
     RunDetail,
     RunList,
     RunStepOut,
     RunSummary,
 )
+from app.services.budgets import SCOPE_RUN, get_run_budget, view_of
 from app.services.runs import (
     InvalidRunTransition,
     RunIdempotencyConflict,
@@ -53,6 +56,7 @@ async def create_run_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Idempotency-Key header is required",
         )
+    await enforce_rate_limit(principal.tenant_id)
     try:
         result = await create_run(
             session,
@@ -60,6 +64,8 @@ async def create_run_endpoint(
             steps=[step.model_dump() for step in payload.steps],
             idempotency_key=idempotency_key,
             actor=principal.label,
+            limit_micros=payload.budget.limit_micros if payload.budget else None,
+            limit_actions=payload.budget.limit_actions if payload.budget else None,
         )
     except RunIdempotencyConflict as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -190,5 +196,13 @@ async def _run_detail(session: AsyncSession, run: Run) -> RunDetail:
                 action_id=action.id if action is not None else None,
             )
         )
+    run_budget = await get_run_budget(
+        session, tenant_id=run.tenant_id, run_id=run.id
+    )
+    budget = (
+        BudgetOut.model_validate(view_of(run_budget, scope=SCOPE_RUN))
+        if run_budget is not None
+        else None
+    )
     summary = RunSummary.model_validate(run)
-    return RunDetail(**summary.model_dump(), steps=steps)
+    return RunDetail(**summary.model_dump(), steps=steps, budget=budget)

@@ -4,6 +4,7 @@ Usage (inside the api container):
     python -m app.cli create-tenant --name acme
     python -m app.cli create-key --tenant acme --name demo-agent --role agent
     python -m app.cli set-policy --tenant acme --tool email.send --mode auto_approve
+    python -m app.cli set-budget --tenant acme --limit-micros 1000000 --limit-actions 100
 """
 
 import argparse
@@ -19,6 +20,7 @@ from app.core.policy import PolicyMode
 from app.core.roles import Role
 from app.models.policy import Policy
 from app.models.tenant import Tenant
+from app.services.budgets import set_tenant_budget
 from app.services.credentials import create_api_key
 
 
@@ -43,6 +45,21 @@ def build_parser() -> argparse.ArgumentParser:
     set_policy.add_argument("--tool", required=True, help="tool name, or * for the default")
     set_policy.add_argument("--mode", required=True, choices=[m.value for m in PolicyMode])
     set_policy.add_argument("--max-amount", type=Decimal, default=None)
+
+    set_budget = commands.add_parser("set-budget", help="set a tenant's budget limits")
+    set_budget.add_argument("--tenant", required=True, help="tenant name or UUID")
+    set_budget.add_argument(
+        "--limit-micros",
+        type=int,
+        default=None,
+        help="cost limit in micro-USD (omit for unlimited)",
+    )
+    set_budget.add_argument(
+        "--limit-actions",
+        type=int,
+        default=None,
+        help="maximum number of actions (omit for unlimited)",
+    )
 
     return parser
 
@@ -115,6 +132,27 @@ async def _set_policy(
     print(f"policy for tenant {tenant.name}: tool={tool} mode={mode}{cap}")
 
 
+async def _set_budget(
+    tenant_ref: str, limit_micros: int | None, limit_actions: int | None
+) -> None:
+    tenant = await _resolve_tenant(tenant_ref)
+    async with SessionLocal() as session:
+        budget = await set_tenant_budget(
+            session,
+            tenant_id=tenant.id,
+            limit_micros=limit_micros,
+            limit_actions=limit_actions,
+        )
+        await session.commit()
+        spent_micros, spent_actions = budget.spent_micros, budget.spent_actions
+    cost = "unlimited" if limit_micros is None else f"{limit_micros} micro-USD"
+    actions = "unlimited" if limit_actions is None else str(limit_actions)
+    print(
+        f"budget for tenant {tenant.name}: cost<={cost}, actions<={actions} "
+        f"(spent {spent_micros} micro-USD, {spent_actions} actions)"
+    )
+
+
 async def _dispatch(args: argparse.Namespace) -> None:
     if args.command == "create-tenant":
         await _create_tenant(args.name)
@@ -122,6 +160,8 @@ async def _dispatch(args: argparse.Namespace) -> None:
         await _create_key(args.tenant, args.name, args.role)
     elif args.command == "set-policy":
         await _set_policy(args.tenant, args.tool, args.mode, args.max_amount)
+    elif args.command == "set-budget":
+        await _set_budget(args.tenant, args.limit_micros, args.limit_actions)
 
 
 async def _run(args: argparse.Namespace) -> None:

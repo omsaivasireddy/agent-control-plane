@@ -6,6 +6,7 @@ from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_session
+from app.core.ratelimit import enforce_rate_limit
 from app.core.roles import Role
 from app.core.security import Principal, require_roles
 from app.core.states import ActionState
@@ -46,6 +47,7 @@ async def submit_action(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Idempotency-Key header is required",
         )
+    await enforce_rate_limit(principal.tenant_id)
     try:
         result = await submit_governed_action(
             session,

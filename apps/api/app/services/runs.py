@@ -23,6 +23,7 @@ from app.core.states import ActionState
 from app.models.action import Action
 from app.models.run import Run
 from app.models.run_event import RunEvent
+from app.services.budgets import create_run_budget
 from app.services.leases import lease_deadline
 from app.services.ledger import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -81,6 +82,25 @@ def build_plan(steps: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return plan
 
 
+def _plan_document(
+    plan: Sequence[Mapping[str, Any]],
+    limit_micros: int | None,
+    limit_actions: int | None,
+) -> dict[str, Any]:
+    """The identity of a run for idempotency: the steps plus any attached budget.
+
+    The budget is included only when one is set, so runs without a budget keep the digest they
+    had before budgets existed and their replays stay idempotent.
+    """
+    document: dict[str, Any] = {"steps": list(plan)}
+    if limit_micros is not None or limit_actions is not None:
+        document["budget"] = {
+            "limit_micros": limit_micros,
+            "limit_actions": limit_actions,
+        }
+    return document
+
+
 async def create_run(
     session: AsyncSession,
     *,
@@ -88,15 +108,18 @@ async def create_run(
     steps: Sequence[Mapping[str, Any]],
     idempotency_key: str,
     actor: str,
+    limit_micros: int | None = None,
+    limit_actions: int | None = None,
 ) -> CreateRunResult:
     """Insert a run once per (tenant, idempotency key), like the action ledger.
 
     A reused key with a different plan is a conflict: the caller asked for a run that was
-    never accepted, and quietly returning the old plan would hide that.
+    never accepted, and quietly returning the old plan would hide that. An optional run budget
+    is part of the plan's identity, so reusing a key with a different budget is a conflict too.
     """
     _plan_idempotency_key(idempotency_key)
     plan = build_plan(steps)
-    digest = digest_args({"steps": plan})
+    digest = digest_args(_plan_document(plan, limit_micros, limit_actions))
 
     statement = (
         pg_insert(Run)
@@ -127,6 +150,13 @@ async def create_run(
         run = await session.get(Run, inserted_id)
         if run is None:  # pragma: no cover - row inserted in this transaction
             raise RunError("inserted run disappeared before it could be read")
+        await create_run_budget(
+            session,
+            tenant_id=tenant_id,
+            run_id=inserted_id,
+            limit_micros=limit_micros,
+            limit_actions=limit_actions,
+        )
         return CreateRunResult(run=run, created=True)
 
     existing = (

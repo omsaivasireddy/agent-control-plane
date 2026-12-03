@@ -48,8 +48,31 @@ class RunStepIn(BaseModel):
     args: dict[str, Any] = Field(default_factory=dict)
 
 
+class BudgetOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    scope: str
+    limit_micros: int | None
+    limit_actions: int | None
+    spent_micros: int
+    spent_actions: int
+    remaining_micros: int | None
+    remaining_actions: int | None
+
+
+class SetBudgetRequest(BaseModel):
+    limit_micros: int | None = Field(default=None, ge=0)
+    limit_actions: int | None = Field(default=None, ge=0)
+
+
+class RunBudgetIn(BaseModel):
+    limit_micros: int | None = Field(default=None, ge=0)
+    limit_actions: int | None = Field(default=None, ge=0)
+
+
 class CreateRunRequest(BaseModel):
     steps: list[RunStepIn] = Field(min_length=1, max_length=50)
+    budget: RunBudgetIn | None = None
 
 
 class RunStepOut(BaseModel):
@@ -74,6 +97,7 @@ class RunSummary(BaseModel):
 
 class RunDetail(RunSummary):
     steps: list[RunStepOut]
+    budget: BudgetOut | None = None
 
 
 class RunList(BaseModel):

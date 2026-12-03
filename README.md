@@ -3,10 +3,10 @@
 A self-hosted, multi-tenant control plane for LLM agents. It sits between an agent and its tools
 and makes tool calls idempotent, policy-checked, approvable and replayable.
 
-> Status: module 5 of 10. The idempotent ledger, policy engine, approvals, `/v1` API with
-> API-key and OIDC auth, durable runs that resume after a worker crash, and the LLM gateway
-> (provider fallback, retries, tenant-scoped cache, token/cost metering) work end to end.
-> Budgets, replay and the console are next.
+> Status: module 6 of 10. The idempotent ledger, policy engine, approvals, `/v1` API with
+> API-key and OIDC auth, durable runs that resume after a worker crash, the LLM gateway
+> (provider fallback, retries, tenant-scoped cache, token/cost metering), and per-tenant and
+> per-run budgets work end to end. Replay and the console are next.
 
 ## What works today
 - `POST /v1/actions` with an `Idempotency-Key`: concurrent duplicates create exactly one action.
@@ -24,6 +24,11 @@ and makes tool calls idempotent, policy-checked, approvable and replayable.
 - LLM gateway: `llm.complete` is a governed action. Providers are tried in order with retries,
   responses are cached per tenant, and every call records tokens, cost and latency.
   `GET /v1/usage` aggregates them.
+- Budgets: per-tenant and per-run limits on spend (micro-USD) and executed action count, checked
+  under a row lock before a tool runs. An action that would exceed a limit is blocked, not
+  executed. `GET`/`PUT /v1/budget` configure the tenant ceiling.
+- Optional submission rate limiting over Redis (`ACP_RATE_LIMIT_ENABLED`), off by default and
+  failing open when Redis is unavailable.
 
 ## Why
 Agents retry, loop and act without oversight. A retry can send an email twice or issue a refund
@@ -145,9 +150,40 @@ errors move to the next provider. Successful responses are cached in Redis under
 includes the tenant, so the cache cannot leak one tenant's completion to another. `GET /v1/usage`
 returns calls, cached calls, hit rate, tokens, actual cost, unpriced calls and saved cost.
 
+### Budgets and limits
+
+Set a tenant ceiling for spend and executed actions (admins only):
+
+```bash
+curl -X PUT localhost:8000/v1/budget \
+  -H "Authorization: Bearer $ACP_ADMIN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"limit_micros":1000000,"limit_actions":500}'
+
+curl localhost:8000/v1/budget -H "Authorization: Bearer $ACP_KEY"
+```
+
+A missing limit (or `null`) means unlimited; a missing row reads as unlimited. `PUT` is
+idempotent and never resets the spent counters, so raising a limit is how you unblock a tenant.
+A run can carry its own budget by adding a `budget` object to `POST /v1/runs`.
+
+Limits are enforced at execution time by the worker, between `approved` and `running`. The
+budget rows are locked, both ceilings are checked, and one action is reserved in the same
+transaction as the transition, so concurrent workers cannot oversell the same budget. Cost is
+recorded in the outcome transaction and only for a newly inserted `gateway_calls` row, so a late
+duplicate result cannot bill twice. When a limit is reached the action becomes `blocked` (a run
+whose step is blocked finishes `blocked`); cost can overshoot by at most the one call already in
+flight. Bootstrap a budget from the CLI with
+`python -m app.cli set-budget --tenant acme --limit-micros 1000000 --limit-actions 500`.
+
+Submission rate limiting is separate and best-effort. Enable it with
+`ACP_RATE_LIMIT_ENABLED=true`; counters live in Redis (`ACP_RATE_LIMIT_REQUESTS`,
+`ACP_RATE_LIMIT_WINDOW_SECONDS`) and a Redis outage fails open, returning `429` with `Retry-After`
+only while the window is exhausted.
+
 ## Layout
 ```
-apps/api      FastAPI service and worker: ledger, policy, approvals, durable runs, LLM gateway
+apps/api      FastAPI service and worker: ledger, policy, approvals, durable runs, gateway, budgets
 apps/console  Next.js console (not started)
 sdk/python    Python SDK (not started)
 docs          spec, architecture and decision records
@@ -194,6 +230,9 @@ with zero extra handler calls.
 - OIDC trusts the token's `tenant_id` and `role` claims. If your provider lets users set those
   claims themselves, map them from a trusted group instead.
 - Keys are revoked, not deleted, and last-used tracking is not implemented yet.
-- No budgets or rate limits yet (module 6); the spend cap is a per-action policy check.
+- Budgets are hard gates on spend and executed action count. There is no soft warning as a limit
+  approaches, and cost can overshoot a limit by the one call already in flight when it is reached.
+- Rate limiting is per tenant and best-effort: it is off by default and fails open if Redis is
+  unavailable, so it is a protection, not a guarantee.
 - No console or SDK yet; the API is the interface.
 - The audit tables are append-only by convention, not yet enforced by database grants.

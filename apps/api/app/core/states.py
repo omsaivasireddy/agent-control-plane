@@ -25,7 +25,9 @@ ALLOWED_TRANSITIONS: dict[ActionState, frozenset[ActionState]] = {
     ActionState.PENDING: frozenset(
         {ActionState.APPROVED, ActionState.REJECTED, ActionState.BLOCKED}
     ),
-    ActionState.APPROVED: frozenset({ActionState.RUNNING}),
+    # Budgets are a hard gate between approval and execution: an approved action can be
+    # blocked if the tenant or run budget is exhausted before the handler starts.
+    ActionState.APPROVED: frozenset({ActionState.RUNNING, ActionState.BLOCKED}),
     ActionState.RUNNING: frozenset(
         {ActionState.SUCCEEDED, ActionState.FAILED, ActionState.UNKNOWN}
     ),

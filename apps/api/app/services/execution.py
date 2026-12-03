@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.states import ActionState
 from app.models.action import Action
+from app.services.budgets import BudgetExceeded, reserve_budget_action
 from app.services.leases import lease_deadline
 from app.services.ledger import InvalidTransition, transition_action
 
@@ -48,37 +49,58 @@ async def claim_next_action(
     worker_id: str,
     lease_seconds: int,
 ) -> Action | None:
-    """Claim one approved standalone action. Cross-tenant, worker-only (ADR 0006)."""
-    worker = worker_id[:MAX_WORKER_ID_LENGTH]
-    action = (
-        await session.execute(
-            select(Action)
-            .where(
-                Action.run_id.is_(None),
-                Action.state == ActionState.APPROVED.value,
-                or_(
-                    Action.lease_expires_at.is_(None),
-                    Action.lease_expires_at < func.now(),
-                ),
-            )
-            .order_by(Action.created_at, Action.id)
-            .limit(1)
-            .with_for_update(skip_locked=True)
-        )
-    ).scalar_one_or_none()
-    if action is None:
-        return None
+    """Claim one approved standalone action. Cross-tenant, worker-only (ADR 0006).
 
-    action.locked_by = worker
-    action.lease_expires_at = lease_deadline(lease_seconds)
-    await begin_action_execution(
-        session,
-        tenant_id=action.tenant_id,
-        action_id=action.id,
-        actor=f"worker:{worker}"[:MAX_WORKER_ID_LENGTH],
-    )
-    await session.flush()
-    return action
+    The tenant budget is reserved under the row lock before the action is moved to ``running``.
+    An action whose budget is exhausted is moved to ``blocked`` instead of started, and the
+    loop continues to the next candidate so one exhausted tenant cannot stall the queue.
+    """
+    worker = worker_id[:MAX_WORKER_ID_LENGTH]
+    actor = f"worker:{worker}"[:MAX_WORKER_ID_LENGTH]
+    while True:
+        action = (
+            await session.execute(
+                select(Action)
+                .where(
+                    Action.run_id.is_(None),
+                    Action.state == ActionState.APPROVED.value,
+                    or_(
+                        Action.lease_expires_at.is_(None),
+                        Action.lease_expires_at < func.now(),
+                    ),
+                )
+                .order_by(Action.created_at, Action.id)
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
+        ).scalar_one_or_none()
+        if action is None:
+            return None
+
+        try:
+            await reserve_budget_action(session, tenant_id=action.tenant_id, run_id=None)
+        except BudgetExceeded as exc:
+            await transition_action(
+                session,
+                tenant_id=action.tenant_id,
+                action_id=action.id,
+                to_state=ActionState.BLOCKED,
+                actor=actor,
+                note=str(exc),
+            )
+            await session.flush()
+            continue
+
+        action.locked_by = worker
+        action.lease_expires_at = lease_deadline(lease_seconds)
+        await begin_action_execution(
+            session,
+            tenant_id=action.tenant_id,
+            action_id=action.id,
+            actor=actor,
+        )
+        await session.flush()
+        return action
 
 
 async def renew_action_lease(

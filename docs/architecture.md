@@ -14,13 +14,17 @@ agent / SDK
     |
     v
 apps/api  (FastAPI)  ------>  Postgres  (source of truth)  <------  workers/ (runs + actions)
-    |  routers: /v1 actions, runs, usage, auth, admin         claim runs/actions, execute steps
-    |  services: submission -> ledger + policy + approvals
+    |  routers: /v1 actions, runs, usage, budget, auth, admin  claim runs/actions, execute steps
+    |  services: submission -> ledger + policy + approvals; budgets gate execution
     |
     +--> gateway (module 5): provider routing, retries, cache, usage metering
+    |        |
+    |        +--> Redis (cache only; loss degrades to a miss)
+    |        +--> provider APIs (OpenAI-compatible) or the offline echo provider
+    |
+    +--> rate limiter (module 6): best-effort submission limit, fails open
              |
-             +--> Redis (cache only; loss degrades to a miss)
-             +--> provider APIs (OpenAI-compatible) or the offline echo provider
+             +--> Redis (counters only; loss fails open; never a correctness gate)
 ```
 
 Planned later: `apps/console` (Next.js) reads the API, and `sdk/python` wraps submission in a
@@ -30,12 +34,12 @@ Planned later: `apps/console` (Next.js) reads the API, and `sdk/python` wraps su
 
 | Path | Responsibility | Status |
 |---|---|---|
-| `apps/api/app/core` | Settings from `ACP_*` env vars, async engine, session factory, primitives: `security` (API keys), `oidc` (JWT), `policy`, `states`, `run_states`, `roles`, `tooling` (handler context/usage) | module 1 + 2 + 3 + 4 + 5 |
-| `apps/api/app/models` | SQLAlchemy 2.0 models; one module per aggregate | tenants, runs, run_events, actions, action_events, api_keys, policies, approvals, gateway_calls |
-| `apps/api/app/routers` | HTTP surface; validation and auth only, no business rules | `/v1` actions, runs, usage, auth, admin |
-| `apps/api/app/services` | `ledger`, `policy`, `approvals`, `submission`, `credentials`, `runs`, `execution`, `usage`; all state transitions live here | module 1 + 2 + 3 + 4 + 5 |
+| `apps/api/app/core` | Settings from `ACP_*` env vars, async engine, session factory, primitives: `security` (API keys), `oidc` (JWT), `policy`, `states`, `run_states`, `roles`, `tooling` (handler context/usage), `ratelimit` (best-effort, fails open) | module 1 + 2 + 3 + 4 + 5 + 6 |
+| `apps/api/app/models` | SQLAlchemy 2.0 models; one module per aggregate | tenants, runs, run_events, actions, action_events, api_keys, policies, approvals, gateway_calls, budgets |
+| `apps/api/app/routers` | HTTP surface; validation and auth only, no business rules | `/v1` actions, runs, usage, budget, auth, admin |
+| `apps/api/app/services` | `ledger`, `policy`, `approvals`, `submission`, `credentials`, `runs`, `execution`, `usage`, `budgets`; all state transitions live here | module 1 + 2 + 3 + 4 + 5 + 6 |
 | `apps/api/app/gateway` | Provider adapters, ordered fallback, retries, tenant-scoped response cache, pricing and the `llm.complete` handler | module 5: LLM gateway |
-| `apps/api/app/workers` | Run and standalone-action claim, leases, execution and the in-process tool registry | module 4 + 5 |
+| `apps/api/app/workers` | Run and standalone-action claim, leases, execution, budget reservation and the in-process tool registry | module 4 + 5 + 6 |
 | `apps/console` | Run timeline, approval queue, cost charts | not started |
 | `sdk/python` | `@governed_tool` decorator over the submit API | not started |
 
@@ -52,6 +56,7 @@ Planned later: `apps/console` (Next.js) reads the API, and `sdk/python` wraps su
 | `policies` | Per-tool mode and spend cap; `tool='*'` is the default | `UNIQUE (tenant_id, tool)` |
 | `approvals` | One decision per action, bound to the args digest | `UNIQUE (action_id)` |
 | `gateway_calls` | Token, cost, cache and latency accounting for one executed action | `UNIQUE (action_id)` |
+| `budgets` | Tenant and per-run spend (micro-USD) and executed-action counters with nullable ceilings | partial `UNIQUE (tenant_id) WHERE scope='tenant'`, `UNIQUE (run_id) WHERE scope='run'` |
 
 Indexes exist for the read paths that matter: the approval queue
 (`tenant_id, state, created_at`), a tenant's recent actions (`tenant_id, created_at`), a run
@@ -60,9 +65,10 @@ timeline (`run_id, created_at`), decisions per tenant (`tenant_id, at`), usage p
 partial indexes for the claim (`created_at, id WHERE run_id IS NULL AND state='approved'`) and
 for stale-lease reconciliation (`lease_expires_at WHERE run_id IS NULL AND state='running'`),
 so run steps never enter those indexes. Events are read by `(action_id, id)` and `(run_id, id)`.
+Budget rows are looked up by `(tenant_id, scope)` and by `(tenant_id, run_id)`.
 
-Later modules add their own tables (budgets, replay records). Nothing is created ahead of the
-module that needs it.
+Later modules add their own tables (replay records). Nothing is created ahead of the module that
+needs it.
 
 ## Request path for a governed action
 
@@ -81,7 +87,10 @@ module that needs it.
 7. Every transition is appended to `action_events` inside the same transaction as the state
    change. Approved actions are executed by the worker: run steps through their run lease, and
    standalone actions through an action lease (ADR 0006).
-8. If the tool is `llm.complete`, the worker calls the gateway instead of a local handler and
+8. Before an approved action starts, the worker reserves one action against the tenant and run
+   budgets under a row lock. If a limit is already reached the action becomes `blocked` instead
+   of running (ADR 0008).
+9. If the tool is `llm.complete`, the worker calls the gateway instead of a local handler and
    records the returned usage with the outcome.
 
 ## Standalone action execution path
@@ -110,6 +119,23 @@ module that needs it.
 5. The worker writes the action outcome and the `gateway_calls` row in one transaction. The
    unique `action_id` makes a late duplicate result unable to bill twice.
 
+## Budget enforcement path
+
+1. `GET /v1/budget` reads the tenant row; `PUT /v1/budget` (admin only) upserts the ceilings and
+   never resets the counters. A run carries its own optional budget from `POST /v1/runs`.
+2. When the worker is about to start an approved action it calls `reserve_budget_action`, which
+   locks the tenant row and, when present, the run row with `SELECT ... FOR UPDATE` — always
+   tenant first, then run, so two workers cannot deadlock.
+3. Both ceilings are checked against the committed counters. If either is reached the action is
+   transitioned `approved -> blocked` with a reason; a run whose step is blocked finishes
+   `blocked`. Nothing is executed.
+4. Otherwise one action is reserved (both counters `+1`) in the same transaction that moves the
+   action to `running`, so a crash before the handler cannot consume budget and a rejection
+   cannot start a call.
+5. Actual cost is added in the outcome transaction, and only when the `gateway_calls` row was
+   newly inserted, so a late duplicate result cannot bill twice. A limit can be exceeded by at
+   most the one call already in flight; the next action is blocked (ADR 0008).
+
 ## Run execution path
 
 1. An agent submits an ordered plan to `POST /v1/runs` with an `Idempotency-Key`. The plan is
@@ -119,8 +145,9 @@ module that needs it.
    approvals therefore apply per step, and a retry returns the existing action.
 4. A step that needs approval parks the run in `waiting_approval`. Approving the action moves
    the run back to `running` and clears its lease, so the worker picks it up again.
-5. An approved step is committed as `running`, the handler is called with no transaction open,
-   and the outcome plus the `next_step` checkpoint are recorded in one transaction.
+5. An approved step reserves its budget and is committed as `running`, the handler is called with
+   no transaction open, and the outcome plus the `next_step` checkpoint are recorded in one
+   transaction. A step the budget rejects is `blocked`, and the run finishes `blocked`.
 6. If the worker dies, its lease expires and another worker resumes at `next_step`. A step whose
    action is still `running` becomes `unknown` and is not replayed, because the handler may
    already have had its side effect.
@@ -143,6 +170,10 @@ module that needs it.
 - **The completion cache is tenant-scoped.** The gateway refuses an empty cache scope and
   includes it in the key, so a shared prompt cannot leak one tenant's response to another
   (ADR 0007).
+- **Budgets are enforced in Postgres, not Redis.** Ceilings and counters live in `budgets` and
+  are locked in the same transaction as the state change, so concurrent workers cannot oversell
+  them. Rate limiting is a separate, best-effort protection that fails open and never decides
+  whether an action is affordable (ADR 0008).
 - **Approval is bound to content.** An approval covers a tool name plus an arguments digest. A
   changed argument set requires a new approval.
 - **Tool handlers may not be idempotent.** The control plane reduces duplicate execution; it
@@ -163,6 +194,9 @@ module that needs it.
 | Every gateway provider fails | Action fails with the per-provider reasons; no usage row |
 | Redis unavailable | Rate limiting and the completion cache degrade; correctness is unaffected |
 | Duplicate gateway result after `unknown` | The action settles once and `gateway_calls` bills once |
+| Budget limit already reached | Action becomes `blocked` with a reason; a run finishes `blocked`; no tool is called |
+| A call overshoots a limit | It is allowed to finish and billed once; the next action is blocked |
+| Rate limit window exhausted | Submission returns `429` with `Retry-After`; no action is created |
 | Approval arrives after args change | Rejected: digest mismatch |
 | Key revoked mid-flight | Next request fails authentication; existing actions keep their history |
 | Policy edited after submit | Action keeps its snapshot; retries are not re-evaluated |
