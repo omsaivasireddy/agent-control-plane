@@ -113,7 +113,7 @@ async def test_worker_executes_a_run_to_completion(db: SessionFactory) -> None:
     tool = tool_name("echo")
     calls: list[int] = []
 
-    async def handler(args):
+    async def handler(args, context):
         calls.append(args["i"])
         return {"ok": True}
 
@@ -158,7 +158,7 @@ async def test_run_waits_for_approval_then_resumes(db: SessionFactory) -> None:
     tool = tool_name("gated")
     calls: list[str] = []
 
-    async def handler(args):
+    async def handler(args, context):
         calls.append("called")
         return {"ok": True}
 
@@ -199,7 +199,7 @@ async def test_rejected_step_fails_the_run(db: SessionFactory) -> None:
     tenant_id = await _tenant(db)
     tool = tool_name("reject")
 
-    async def handler(args):
+    async def handler(args, context):
         return {}
 
     register_tool(tool, handler)
@@ -230,7 +230,7 @@ async def test_blocked_step_stops_the_run(db: SessionFactory) -> None:
     tool = tool_name("blocked")
     calls: list[str] = []
 
-    async def handler(args):
+    async def handler(args, context):
         calls.append("called")
         return {}
 
@@ -257,7 +257,7 @@ async def test_handler_failure_stops_at_the_failed_step(db: SessionFactory) -> N
     tool = tool_name("fails")
     calls: list[int] = []
 
-    async def handler(args):
+    async def handler(args, context):
         calls.append(args["i"])
         raise RuntimeError("boom")
 
@@ -287,7 +287,7 @@ async def test_crash_between_steps_resumes_without_replaying(
     tool = tool_name("resume")
     calls: list[int] = []
 
-    async def handler(args):
+    async def handler(args, context):
         calls.append(args["i"])
         return {"ok": True}
 
@@ -334,7 +334,7 @@ async def test_crash_during_handler_is_not_replayed(db: SessionFactory) -> None:
     tool = tool_name("ambiguous")
     calls: list[int] = []
 
-    async def handler(args):
+    async def handler(args, context):
         calls.append(args["i"])
         raise SimulatedCrash
 

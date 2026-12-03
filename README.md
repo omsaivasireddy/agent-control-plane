@@ -3,9 +3,10 @@
 A self-hosted, multi-tenant control plane for LLM agents. It sits between an agent and its tools
 and makes tool calls idempotent, policy-checked, approvable and replayable.
 
-> Status: module 4 of 10. The idempotent ledger, policy engine, approvals, `/v1` API with
-> API-key and OIDC auth, and durable runs that resume after a worker crash work end to end.
-> The gateway, budgets, replay and the console are next.
+> Status: module 5 of 10. The idempotent ledger, policy engine, approvals, `/v1` API with
+> API-key and OIDC auth, durable runs that resume after a worker crash, and the LLM gateway
+> (provider fallback, retries, tenant-scoped cache, token/cost metering) work end to end.
+> Budgets, replay and the console are next.
 
 ## What works today
 - `POST /v1/actions` with an `Idempotency-Key`: concurrent duplicates create exactly one action.
@@ -18,6 +19,11 @@ and makes tool calls idempotent, policy-checked, approvable and replayable.
 - Durable runs: `POST /v1/runs` with ordered steps, executed by a leased worker, checkpointed
   after every step. A crashed worker's run is resumed by another worker; an in-flight step is
   reported as `unknown`, never replayed.
+- Standalone actions are executed by the same worker through an action lease, with stale leases
+  reconciled to `unknown` instead of replayed.
+- LLM gateway: `llm.complete` is a governed action. Providers are tried in order with retries,
+  responses are cached per tenant, and every call records tokens, cost and latency.
+  `GET /v1/usage` aggregates them.
 
 ## Why
 Agents retry, loop and act without oversight. A retry can send an email twice or issue a refund
@@ -112,9 +118,36 @@ If a worker dies, its lease expires and another worker resumes at `next_step`. A
 mid-handler is reported as `unknown` instead of being replayed, because the side effect may
 already have happened.
 
+### LLM gateway
+
+`llm.complete` is a normal governed action, so policy and approvals apply before a provider is
+called:
+
+```bash
+curl -X POST localhost:8000/v1/actions \
+  -H "Authorization: Bearer $ACP_KEY" \
+  -H "Idempotency-Key: llm-demo-1" \
+  -H "Content-Type: application/json" \
+  -d '{"tool":"llm.complete","args":{"prompt":"Say hello in one short sentence."}}'
+```
+
+The default provider is an offline echo, so the demo runs without credentials. Point it at an
+OpenAI-compatible endpoint with `ACP_GATEWAY_PROVIDERS`; prices are USD per million tokens and
+an unpriced model records `null` rather than a made-up zero:
+
+```bash
+export ACP_GATEWAY_PROVIDERS='[{"name":"openai","kind":"openai","base_url":"https://api.openai.com/v1","api_key":"sk-...","model":"gpt-4o-mini"}]'
+export ACP_GATEWAY_PRICES='{"gpt-4o-mini":{"input":0.15,"output":0.60}}'
+```
+
+Providers are tried in order. Timeouts, 429s and 5xx are retried on the same provider; other
+errors move to the next provider. Successful responses are cached in Redis under a key that
+includes the tenant, so the cache cannot leak one tenant's completion to another. `GET /v1/usage`
+returns calls, cached calls, hit rate, tokens, actual cost, unpriced calls and saved cost.
+
 ## Layout
 ```
-apps/api      FastAPI service and run worker: ledger, policy, approvals, durable runs
+apps/api      FastAPI service and worker: ledger, policy, approvals, durable runs, LLM gateway
 apps/console  Next.js console (not started)
 sdk/python    Python SDK (not started)
 docs          spec, architecture and decision records
@@ -132,21 +165,32 @@ cd apps/api && python -m scripts.bench
 docker compose start worker
 ```
 
+The gateway benchmark uses the real Redis cache and the offline echo provider, with a unique
+cache prefix per run:
+
+```bash
+cd apps/api && python -m scripts.bench_gateway
+```
+
 | Metric | Result |
 |---|---|
 | 200 sequential action submits | p50 15.0 ms, p95 19.4 ms, p99 22.0 ms |
 | 50 parallel submits, same idempotency key | 1 created, 49 replayed, exactly 1 row |
 | 20-step run through the worker | 0.89 s total, 22.5 steps/s, status `succeeded` |
+| 1,000 gateway requests over 10 unique prompts | 99% cache hit rate, 100 µUSD actual vs 10,000 µUSD uncached, 99% saved, 896 req/s |
 
 Crash behaviour is asserted by tests rather than timed: a crash between steps resumes at
 `next_step` with zero replayed steps, and a crash during a handler marks the step `unknown`
 with zero extra handler calls.
 
 ## Known limitations
-- The worker executes in-process handlers only (`echo` is built in). Real tool transports,
-  retries, caching and cost metering are module 5.
-- An `unknown` step is surfaced for inspection; there is no automatic or one-command
-  reconciliation yet.
+- The only network provider is an OpenAI-compatible `/chat/completions` adapter; MCP and
+  arbitrary HTTP tool transports are not built yet. `echo` and `llm.complete` are the built-in
+  handlers.
+- The gateway cache is exact-match on the canonical request. There is no semantic cache and no
+  cache invalidation API; entries expire by TTL.
+- An `unknown` step or standalone action is surfaced for inspection; there is no automatic or
+  one-command reconciliation yet.
 - OIDC trusts the token's `tenant_id` and `role` claims. If your provider lets users set those
   claims themselves, map them from a trusted group instead.
 - Keys are revoked, not deleted, and last-used tracking is not implemented yet.

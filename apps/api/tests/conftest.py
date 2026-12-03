@@ -16,7 +16,8 @@ from app.core.db import get_session
 from app.main import app
 
 _TABLES = (
-    "run_events, action_events, approvals, actions, policies, api_keys, runs, tenants"
+    "gateway_calls, run_events, action_events, approvals, actions, policies, "
+    "api_keys, runs, tenants"
 )
 
 

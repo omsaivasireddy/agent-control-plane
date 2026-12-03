@@ -29,7 +29,15 @@ from app.core.config import settings
 from app.core.db import SessionLocal, engine
 from app.core.run_states import RunState
 from app.core.states import ActionState
-from app.services.execution import begin_action_execution, finish_action_execution
+from app.core.tooling import ToolContext
+from app.gateway.runtime import close_gateway
+from app.services.execution import (
+    begin_action_execution,
+    claim_next_action,
+    finish_action_execution,
+    reconcile_stale_actions,
+    renew_action_lease,
+)
 from app.services.ledger import ActionNotFound, InvalidTransition, transition_action
 from app.services.runs import (
     claim_next_run,
@@ -37,6 +45,7 @@ from app.services.runs import (
     renew_run_lease,
 )
 from app.services.submission import submit_governed_action
+from app.services.usage import record_gateway_usage
 from app.workers.tools import invoke_tool
 
 logger = logging.getLogger("acp.worker")
@@ -259,10 +268,16 @@ async def advance_run(
             # Another owner changed the action between the submit and the start.
             return LOST
 
-        payload: dict | None = None
+        tool_result = None
         error: str | None = None
+        context = ToolContext(
+            tenant_id=tenant_id,
+            action_id=action_id,
+            run_id=run_id,
+            actor=actor,
+        )
         try:
-            payload = await invoke_tool(tool, args)
+            tool_result = await invoke_tool(tool, args, context=context)
         except Exception as exc:  # noqa: BLE001 - a handler failure is data, not a crash
             error = f"{type(exc).__name__}: {exc}"[:2000]
             logger.warning("tool %s failed for run %s: %s", tool, run_id, error)
@@ -279,10 +294,18 @@ async def advance_run(
                 session,
                 tenant_id=tenant_id,
                 action_id=action_id,
-                result=payload,
+                result=tool_result.payload if tool_result is not None else None,
                 error=error,
                 actor=actor,
             )
+            if tool_result is not None and tool_result.usage is not None:
+                await record_gateway_usage(
+                    session,
+                    tenant_id=tenant_id,
+                    action_id=action_id,
+                    run_id=run_id,
+                    usage=tool_result.usage,
+                )
             if run is not None and run.next_step == index:
                 if error is None:
                     run.next_step = index + 1
@@ -302,6 +325,108 @@ async def advance_run(
             return FAILED
 
 
+async def execute_action(
+    session_factory: SessionFactory,
+    *,
+    action_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    worker_id: str,
+) -> str:
+    """Execute one claimed standalone action. Safe to call twice."""
+    actor = f"worker:{worker_id}"[:100]
+    async with session_factory() as session:
+        action = await renew_action_lease(
+            session,
+            tenant_id=tenant_id,
+            action_id=action_id,
+            worker_id=worker_id,
+            lease_seconds=settings.worker_lease_seconds,
+        )
+        if action is None:
+            return LOST
+        tool = action.tool
+        args = dict(action.args)
+        await session.commit()
+
+    context = ToolContext(
+        tenant_id=tenant_id,
+        action_id=action_id,
+        run_id=None,
+        actor=actor,
+    )
+    tool_result = None
+    error: str | None = None
+    try:
+        tool_result = await invoke_tool(tool, args, context=context)
+    except Exception as exc:  # noqa: BLE001 - a handler failure is data, not a crash
+        error = f"{type(exc).__name__}: {exc}"[:2000]
+        logger.warning("tool %s failed for action %s: %s", tool, action_id, error)
+
+    async with session_factory() as session:
+        # Best effort: if the lease was lost, the late result can still settle an unknown
+        # action, because the handler may already have had its side effect.
+        await renew_action_lease(
+            session,
+            tenant_id=tenant_id,
+            action_id=action_id,
+            worker_id=worker_id,
+            lease_seconds=settings.worker_lease_seconds,
+        )
+        await finish_action_execution(
+            session,
+            tenant_id=tenant_id,
+            action_id=action_id,
+            result=tool_result.payload if tool_result is not None else None,
+            error=error,
+            actor=actor,
+        )
+        if tool_result is not None and tool_result.usage is not None:
+            await record_gateway_usage(
+                session,
+                tenant_id=tenant_id,
+                action_id=action_id,
+                run_id=None,
+                usage=tool_result.usage,
+            )
+        await session.commit()
+
+    return FAILED if error is not None else SUCCEEDED
+
+
+async def action_once(
+    session_factory: SessionFactory,
+    *,
+    worker_id: str | None = None,
+) -> bool:
+    """Reconcile stale actions and execute at most one standalone action."""
+    worker = (worker_id or resolve_worker_id())[:100]
+
+    async with session_factory() as session:
+        reconciled = await reconcile_stale_actions(session, worker_id=worker)
+        await session.commit()
+    if reconciled:
+        return True
+
+    async with session_factory() as session:
+        action = await claim_next_action(
+            session,
+            worker_id=worker,
+            lease_seconds=settings.worker_lease_seconds,
+        )
+        await session.commit()
+        if action is None:
+            return False
+        action_id, tenant_id = action.id, action.tenant_id
+
+    await execute_action(
+        session_factory,
+        action_id=action_id,
+        tenant_id=tenant_id,
+        worker_id=worker,
+    )
+    return True
+
+
 async def run_forever(
     session_factory: SessionFactory = SessionLocal,
     *,
@@ -316,13 +441,15 @@ async def run_forever(
         except NotImplementedError:  # pragma: no cover - Windows event loop
             pass
 
-    logger.info("run worker %s started", worker)
+    logger.info("worker %s started", worker)
     try:
         while not stop.is_set():
             try:
-                worked = await run_once(session_factory, worker_id=worker)
-            except Exception:  # one bad run must not kill the worker
-                logger.exception("run worker iteration failed")
+                worked_run = await run_once(session_factory, worker_id=worker)
+                worked_action = await action_once(session_factory, worker_id=worker)
+                worked = worked_run or worked_action
+            except Exception:  # one bad run or action must not kill the worker
+                logger.exception("worker iteration failed")
                 worked = False
             if worked:
                 continue
@@ -333,7 +460,7 @@ async def run_forever(
             except TimeoutError:
                 continue
     finally:
-        logger.info("run worker %s stopped", worker)
+        logger.info("worker %s stopped", worker)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -349,11 +476,15 @@ async def _main(args: argparse.Namespace) -> None:
     worker = (args.worker_id or resolve_worker_id())[:100]
     try:
         if args.once:
-            while await run_once(SessionLocal, worker_id=worker):
-                pass
+            while True:
+                worked_run = await run_once(SessionLocal, worker_id=worker)
+                worked_action = await action_once(SessionLocal, worker_id=worker)
+                if not (worked_run or worked_action):
+                    break
         else:
             await run_forever(SessionLocal, worker_id=worker)
     finally:
+        await close_gateway()
         await engine.dispose()
 
 

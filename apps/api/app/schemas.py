@@ -81,6 +81,17 @@ class RunList(BaseModel):
     next_cursor: str | None
 
 
+class UsageSummary(BaseModel):
+    calls: int
+    cached_calls: int
+    cache_hit_rate: float
+    input_tokens: int
+    output_tokens: int
+    cost_micros: int
+    unpriced_calls: int
+    saved_cost_micros: int
+
+
 class PrincipalOut(BaseModel):
     tenant_id: uuid.UUID
     api_key_id: uuid.UUID | None

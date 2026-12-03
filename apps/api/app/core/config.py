@@ -1,5 +1,24 @@
-from pydantic import model_validator
+from typing import Literal
+
+from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ProviderConfig(BaseModel):
+    """One gateway provider, in fallback order."""
+
+    name: str = Field(min_length=1, max_length=100)
+    kind: Literal["openai", "echo"] = "echo"
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = Field(default=None, max_length=200)
+    timeout_seconds: float = Field(default=10.0, gt=0)
+
+    @model_validator(mode="after")
+    def _openai_needs_a_base_url(self) -> "ProviderConfig":
+        if self.kind == "openai" and not self.base_url:
+            raise ValueError("openai providers need base_url")
+        return self
 
 
 class Settings(BaseSettings):
@@ -23,6 +42,21 @@ class Settings(BaseSettings):
     worker_poll_seconds: float = 1.0
     worker_id: str | None = None
     tool_timeout_seconds: float = 30.0
+
+    # LLM gateway. Providers are tried in order; the first is the default. The local echo
+    # provider keeps the demo runnable without credentials; point `kind` at "openai" and set
+    # base_url/api_key for a real provider.
+    gateway_providers: list[ProviderConfig] = Field(
+        default_factory=lambda: [
+            ProviderConfig(name="local", kind="echo", model="local-echo")
+        ]
+    )
+    gateway_prices: dict[str, dict[str, float]] = Field(default_factory=dict)
+    # Extra attempts per provider after the first one. 2 means at most 3 attempts.
+    gateway_retries: int = Field(default=2, ge=0, le=5)
+    gateway_retry_backoff_seconds: float = Field(default=0.2, ge=0, le=10)
+    gateway_cache_enabled: bool = True
+    gateway_cache_ttl_seconds: int = Field(default=300, ge=1)
 
     @model_validator(mode="after")
     def _lease_outlives_handlers(self) -> "Settings":

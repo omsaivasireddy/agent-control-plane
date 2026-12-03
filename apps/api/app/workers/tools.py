@@ -1,8 +1,11 @@
-"""Tool handler registry used by the run worker.
+"""Tool handler registry used by the worker.
 
-The full gateway (routing, retries, cache, cost) is module 5. Module 4 needs a real seam to
-execute something, so handlers register here by name and the worker calls them under a
-timeout with no database transaction open.
+Handlers run with no database transaction open. They receive a ``ToolContext`` (tenant,
+action and run identity) and return either a plain payload mapping or a ``ToolResult`` that
+also carries token/cost usage for the worker to persist with the action outcome.
+
+The full tool transport layer is a later module; ``echo`` and ``llm.complete`` are the
+built-ins needed for the current demo and tests.
 """
 
 import asyncio
@@ -10,8 +13,12 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from app.core.config import settings
+from app.core.tooling import ToolContext, ToolResult
+from app.gateway.handler import llm_complete
 
-Handler = Callable[[Mapping[str, Any]], Awaitable[dict[str, Any]]]
+Handler = Callable[
+    [Mapping[str, Any], ToolContext], Awaitable[ToolResult | Mapping[str, Any]]
+]
 
 _HANDLERS: dict[str, Handler] = {}
 
@@ -21,7 +28,7 @@ class ToolNotRegistered(Exception):
 
 
 class InvalidToolResult(Exception):
-    """A handler must return a JSON object."""
+    """A handler must return a JSON object or a ToolResult."""
 
 
 def register_tool(name: str, handler: Handler) -> None:
@@ -37,23 +44,30 @@ def clear_tools() -> None:
     _HANDLERS.clear()
 
 
-async def invoke_tool(tool: str, args: Mapping[str, Any]) -> dict[str, Any]:
+async def invoke_tool(
+    tool: str, args: Mapping[str, Any], *, context: ToolContext
+) -> ToolResult:
     handler = _HANDLERS.get(tool)
     if handler is None:
         raise ToolNotRegistered(f"no handler registered for tool {tool!r}")
 
     async with asyncio.timeout(settings.tool_timeout_seconds):
-        result = await handler(args)
+        raw = await handler(args, context)
 
-    if not isinstance(result, dict):
-        raise InvalidToolResult(
-            f"handler for {tool!r} returned {type(result).__name__}, expected an object"
-        )
-    return result
+    if isinstance(raw, ToolResult):
+        return raw
+    if isinstance(raw, Mapping):
+        return ToolResult(payload=dict(raw))
+    raise InvalidToolResult(
+        f"handler for {tool!r} returned {type(raw).__name__}, expected an object"
+    )
 
 
-async def _echo(args: Mapping[str, Any]) -> dict[str, Any]:
+async def _echo(
+    args: Mapping[str, Any], context: ToolContext
+) -> dict[str, Any]:
     return {"echo": dict(args)}
 
 
 register_tool("echo", _echo)
+register_tool("llm.complete", llm_complete)

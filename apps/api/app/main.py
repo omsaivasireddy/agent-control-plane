@@ -5,13 +5,14 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_session
-from app.routers import actions, admin, auth, runs
+from app.routers import actions, admin, auth, runs, usage
 
 app = FastAPI(title="Agent Control Plane", version="0.1.0")
 app.include_router(actions.router)
 app.include_router(admin.router)
 app.include_router(auth.router)
 app.include_router(runs.router)
+app.include_router(usage.router)
 
 
 @app.get("/health")

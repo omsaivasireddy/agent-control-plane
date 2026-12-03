@@ -45,6 +45,19 @@ class Action(Base):
         Index("ix_actions_tenant_state_created", "tenant_id", "state", "created_at"),
         Index("ix_actions_tenant_created", "tenant_id", "created_at"),
         Index("ix_actions_run_created", "run_id", "created_at"),
+        # Cross-tenant worker queries for standalone actions (ADR 0006). Both are partial so
+        # run-step actions never enter the index.
+        Index(
+            "ix_actions_standalone_claim",
+            "created_at",
+            "id",
+            postgresql_where=text("run_id IS NULL AND state = 'approved'"),
+        ),
+        Index(
+            "ix_actions_standalone_lease",
+            "lease_expires_at",
+            postgresql_where=text("run_id IS NULL AND state = 'running'"),
+        ),
         Index(
             "uq_actions_run_step",
             "run_id",
@@ -64,6 +77,10 @@ class Action(Base):
         ForeignKey("runs.id", ondelete="RESTRICT"), nullable=True
     )
     step_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    locked_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     tool: Mapped[str] = mapped_column(String(200), nullable=False)
     args: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")

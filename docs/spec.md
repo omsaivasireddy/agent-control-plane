@@ -75,8 +75,26 @@ waiting_approval -> failed (step rejected) | canceled
   renewing; another worker claims the run when the lease expires.
 - A step left `running` means the handler may already have run. The action and run become
   `unknown`; they are never replayed automatically.
-- Handlers are registered in-process. The gateway (module 5) adds real tool transports, retries
-  and cost metering on top of this seam.
+- Handlers are registered in-process. `llm.complete` is a built-in handler that calls the
+  gateway; other tool transports register a handler with the same seam.
+
+## LLM gateway (module 5)
+- `llm.complete` is a normal governed tool: it is submitted, policy-checked, approved and
+  executed like any other action, and its run steps use the same checkpoint and audit trail.
+- Providers are tried in order. A transient error (timeout, 429, 5xx) is retried on the same
+  provider up to `ACP_GATEWAY_RETRIES` extra attempts; a non-transient error moves to the next
+  provider. If every provider fails the action fails with the per-provider reasons.
+- Responses are cached in Redis under a key that includes the tenant, so one tenant can never
+  read another tenant's completion. A cache hit skips the provider, records zero actual cost
+  and records the avoided cost. Losing Redis degrades to a cache miss, never to a wrong answer.
+- Every successful call writes `gateway_calls` in the same transaction as the action outcome:
+  provider, model, input/output tokens, attempts, latency, actual cost and saved cost. The
+  unique `action_id` plus `ON CONFLICT DO NOTHING` means a late duplicate result cannot bill
+  the same action twice.
+- Prices are USD per million tokens and are stored as micro-USD, so a token at price `p` costs
+  exactly `p` micro-USD. A model with no configured price records `NULL`, not zero.
+- `GET /v1/usage` aggregates one tenant's calls, cached calls, tokens, actual cost, unpriced
+  calls, saved cost and cache hit rate.
 
 ## Core tables (first sketch)
 - tenants(id, name)
@@ -86,7 +104,8 @@ waiting_approval -> failed (step rejected) | canceled
   - UNIQUE (tenant_id, idempotency_key)
 - run_events(id, run_id, from_state, to_state, actor, at, note)
 - actions(id, tenant_id, run_id, step_index, tool, args_json, args_digest, idempotency_key,
-  state, policy_mode, policy_reason, result_json, error, created_at, updated_at)
+  state, policy_mode, policy_reason, result_json, error, locked_by, lease_expires_at,
+  created_at, updated_at)
   - UNIQUE (tenant_id, idempotency_key)
   - UNIQUE (run_id, step_index) where both are not null
 - action_events(id, action_id, from_state, to_state, actor, at, note)
@@ -94,6 +113,9 @@ waiting_approval -> failed (step rejected) | canceled
   - UNIQUE (action_id)
 - policies(id, tenant_id, tool, mode, max_amount, rules_json)
   - UNIQUE (tenant_id, tool)
+- gateway_calls(id, tenant_id, action_id, run_id, provider, model, input_tokens, output_tokens,
+  cost_micros, saved_cost_micros, cached, attempts, latency_ms, at)
+  - UNIQUE (action_id)
 
 ## Measured results (for the README and resume)
 - Duplicates executed across N parallel duplicate submits: **0** (50 parallel submits create
@@ -101,7 +123,8 @@ waiting_approval -> failed (step rejected) | canceled
 - Runs recovered after worker kills: **asserted by tests** (crash between steps resumes at the
   checkpoint with zero replays; crash during a handler yields `unknown`, no replay).
 - Throughput and p95 latency: **recorded in the README** (local, in-process ASGI).
-- Cache hit rate and cost saved on a repeated-prompt workload: pending module 5.
+- Cache hit rate and cost saved on a repeated-prompt workload: **recorded in the README**
+  (990 hits out of 1,000 requests over 10 unique prompts, 99% of cost avoided).
 - Percentage of unsafe actions blocked by the red-team set: pending module 7.
 
 ## Non-goals

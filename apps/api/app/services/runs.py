@@ -11,7 +11,6 @@ only by the worker, and every query after the claim is scoped by the run's ``ten
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import func, or_, select
@@ -24,6 +23,7 @@ from app.core.states import ActionState
 from app.models.action import Action
 from app.models.run import Run
 from app.models.run_event import RunEvent
+from app.services.leases import lease_deadline
 from app.services.ledger import (
     MAX_IDEMPOTENCY_KEY_LENGTH,
     MAX_TOOL_NAME_LENGTH,
@@ -220,7 +220,7 @@ async def claim_next_run(
             note="claimed",
         )
     run.locked_by = worker_id[:100]
-    run.lease_expires_at = _lease_deadline(lease_seconds)
+    run.lease_expires_at = lease_deadline(lease_seconds)
     run.attempts += 1
     await session.flush()
     return run
@@ -253,7 +253,7 @@ async def renew_run_lease(
     ).scalar_one_or_none()
     if run is None:
         return None
-    run.lease_expires_at = _lease_deadline(lease_seconds)
+    run.lease_expires_at = lease_deadline(lease_seconds)
     await session.flush()
     return run
 
@@ -382,13 +382,6 @@ def release_lease(run: Run) -> None:
 def _release_lease(run: Run) -> None:
     run.locked_by = None
     run.lease_expires_at = None
-
-
-def _lease_deadline(lease_seconds: int):
-    if lease_seconds <= 0:
-        raise ValueError("lease_seconds must be positive")
-    # now() is the database clock; the offset only says how long the lease lasts.
-    return func.now() + timedelta(seconds=lease_seconds)
 
 
 async def _transition_locked(

@@ -194,7 +194,7 @@ async def test_api_approval_unblocks_the_worker(
     tenant_id = await _tenant(db)
     tool = f"run.api.{uuid.uuid4().hex[:8]}"
 
-    async def handler(args):
+    async def handler(args, context):
         return {"ok": True}
 
     register_tool(tool, handler)

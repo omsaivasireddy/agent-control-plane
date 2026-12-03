@@ -13,26 +13,29 @@ control plane executes or rejects it.
 agent / SDK
     |
     v
-apps/api  (FastAPI)  ------>  Postgres  (source of truth)  <------  workers/ (durable runs)
-    |  routers: /v1 actions, runs, auth, admin                claim runs, execute steps
+apps/api  (FastAPI)  ------>  Postgres  (source of truth)  <------  workers/ (runs + actions)
+    |  routers: /v1 actions, runs, usage, auth, admin         claim runs/actions, execute steps
     |  services: submission -> ledger + policy + approvals
     |
-    +--> tool handlers (HTTP, internal services, MCP)   [module 5: the gateway]
+    +--> gateway (module 5): provider routing, retries, cache, usage metering
+             |
+             +--> Redis (cache only; loss degrades to a miss)
+             +--> provider APIs (OpenAI-compatible) or the offline echo provider
 ```
 
-Planned later: the gateway calls real tool transports with retries and cost metering,
-`apps/console` (Next.js) reads the API, and `sdk/python` wraps submission in a
+Planned later: `apps/console` (Next.js) reads the API, and `sdk/python` wraps submission in a
 `@governed_tool` decorator.
 
 ## Components
 
 | Path | Responsibility | Status |
 |---|---|---|
-| `apps/api/app/core` | Settings from `ACP_*` env vars, async engine, session factory, primitives: `security` (API keys), `oidc` (JWT), `policy`, `states`, `run_states`, `roles` | module 1 + 2 + 3 + 4 |
-| `apps/api/app/models` | SQLAlchemy 2.0 models; one module per aggregate | tenants, runs, run_events, actions, action_events, api_keys, policies, approvals |
-| `apps/api/app/routers` | HTTP surface; validation and auth only, no business rules | `/v1` actions, runs, auth, admin |
-| `apps/api/app/services` | `ledger`, `policy`, `approvals`, `submission`, `credentials`, `runs`, `execution`; all state transitions live here | module 1 + 2 + 3 + 4 |
-| `apps/api/app/workers` | Run claim, leases, step execution and tool registry | module 4: durable runs |
+| `apps/api/app/core` | Settings from `ACP_*` env vars, async engine, session factory, primitives: `security` (API keys), `oidc` (JWT), `policy`, `states`, `run_states`, `roles`, `tooling` (handler context/usage) | module 1 + 2 + 3 + 4 + 5 |
+| `apps/api/app/models` | SQLAlchemy 2.0 models; one module per aggregate | tenants, runs, run_events, actions, action_events, api_keys, policies, approvals, gateway_calls |
+| `apps/api/app/routers` | HTTP surface; validation and auth only, no business rules | `/v1` actions, runs, usage, auth, admin |
+| `apps/api/app/services` | `ledger`, `policy`, `approvals`, `submission`, `credentials`, `runs`, `execution`, `usage`; all state transitions live here | module 1 + 2 + 3 + 4 + 5 |
+| `apps/api/app/gateway` | Provider adapters, ordered fallback, retries, tenant-scoped response cache, pricing and the `llm.complete` handler | module 5: LLM gateway |
+| `apps/api/app/workers` | Run and standalone-action claim, leases, execution and the in-process tool registry | module 4 + 5 |
 | `apps/console` | Run timeline, approval queue, cost charts | not started |
 | `sdk/python` | `@governed_tool` decorator over the submit API | not started |
 
@@ -48,14 +51,18 @@ Planned later: the gateway calls real tool transports with retries and cost mete
 | `action_events` | Append-only audit of every transition | FK to action, `RESTRICT` delete |
 | `policies` | Per-tool mode and spend cap; `tool='*'` is the default | `UNIQUE (tenant_id, tool)` |
 | `approvals` | One decision per action, bound to the args digest | `UNIQUE (action_id)` |
+| `gateway_calls` | Token, cost, cache and latency accounting for one executed action | `UNIQUE (action_id)` |
 
 Indexes exist for the read paths that matter: the approval queue
 (`tenant_id, state, created_at`), a tenant's recent actions (`tenant_id, created_at`), a run
-timeline (`run_id, created_at`), decisions per tenant (`tenant_id, at`), and the worker's claim
-(`status, created_at`). Events are read by `(action_id, id)` and `(run_id, id)`.
+timeline (`run_id, created_at`), decisions per tenant (`tenant_id, at`), usage per tenant
+(`tenant_id, at`), and the worker's run claim (`status, created_at`). Standalone actions use
+partial indexes for the claim (`created_at, id WHERE run_id IS NULL AND state='approved'`) and
+for stale-lease reconciliation (`lease_expires_at WHERE run_id IS NULL AND state='running'`),
+so run steps never enter those indexes. Events are read by `(action_id, id)` and `(run_id, id)`.
 
-Later modules add their own tables (budgets, replay records, gateway usage). Nothing is created
-ahead of the module that needs it.
+Later modules add their own tables (budgets, replay records). Nothing is created ahead of the
+module that needs it.
 
 ## Request path for a governed action
 
@@ -72,8 +79,36 @@ ahead of the module that needs it.
 6. An approver or admin decides with the digest they reviewed. A changed payload fails the
    digest check.
 7. Every transition is appended to `action_events` inside the same transaction as the state
-   change. Approved actions are executed by the run worker; the gateway (module 5) adds real
-   tool transports, retries and metering.
+   change. Approved actions are executed by the worker: run steps through their run lease, and
+   standalone actions through an action lease (ADR 0006).
+8. If the tool is `llm.complete`, the worker calls the gateway instead of a local handler and
+   records the returned usage with the outcome.
+
+## Standalone action execution path
+
+1. `POST /v1/actions` creates an action with `run_id IS NULL`. Auto-approved actions are
+   immediately claimable; approval-gated actions become claimable after the decision.
+2. The worker claims one approved action with `FOR UPDATE SKIP LOCKED`, takes an action lease
+   (`locked_by`, `lease_expires_at`) and moves it to `running`.
+3. The handler runs with no transaction open. Before recording the outcome the worker renews
+   the lease; if the lease was lost the result may still settle an `unknown` action, because
+   the side effect is real.
+4. A crash leaves the action `running`; reconciliation moves it to `unknown` when the lease
+   expires and never re-executes it.
+
+## Gateway path
+
+1. `llm.complete` is a normal governed action, so policy and approvals apply before any provider
+   is called.
+2. The gateway looks up a tenant-scoped cache key first. A hit returns the cached completion
+   with zero actual cost and the avoided cost, and never calls a provider.
+3. On a miss it tries providers in order. Transient failures are retried on the same provider;
+   non-transient failures move to the next provider; an unexpected adapter exception is treated
+   as a non-transient provider failure so fallback still works.
+4. A success is priced from the model's USD-per-million-token price, cached, and returned with
+   token counts, attempts and latency.
+5. The worker writes the action outcome and the `gateway_calls` row in one transaction. The
+   unique `action_id` makes a late duplicate result unable to bill twice.
 
 ## Run execution path
 
@@ -105,6 +140,9 @@ ahead of the module that needs it.
   by the run's or action's `tenant_id`.
 - **Postgres is authoritative.** If Redis is lost, correctness must be unaffected. Redis is for
   rate limits, caches and singleflight hints only (see ADR 0001).
+- **The completion cache is tenant-scoped.** The gateway refuses an empty cache scope and
+  includes it in the key, so a shared prompt cannot leak one tenant's response to another
+  (ADR 0007).
 - **Approval is bound to content.** An approval covers a tool name plus an arguments digest. A
   changed argument set requires a new approval.
 - **Tool handlers may not be idempotent.** The control plane reduces duplicate execution; it
@@ -120,7 +158,11 @@ ahead of the module that needs it.
 | Worker dies between steps | Lease expires; another worker resumes at `next_step`; completed steps are not replayed |
 | Worker dies during a handler | Action and run become `unknown`; the handler is not replayed automatically |
 | Worker loses its lease mid-handler | It records the action outcome but does not advance the checkpoint |
-| Redis unavailable | Rate limiting degrades; correctness is unaffected |
+| Gateway provider times out or returns 429/5xx | Retried on the same provider, then the next provider |
+| Gateway provider returns a 4xx or malformed body | Not retried; the next provider is tried |
+| Every gateway provider fails | Action fails with the per-provider reasons; no usage row |
+| Redis unavailable | Rate limiting and the completion cache degrade; correctness is unaffected |
+| Duplicate gateway result after `unknown` | The action settles once and `gateway_calls` bills once |
 | Approval arrives after args change | Rejected: digest mismatch |
 | Key revoked mid-flight | Next request fails authentication; existing actions keep their history |
 | Policy edited after submit | Action keeps its snapshot; retries are not re-evaluated |
