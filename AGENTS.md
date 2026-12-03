@@ -30,9 +30,10 @@ Build order is fixed by `docs/spec.md`. Do not start a module before the one bef
 6. **Approval binds content.** An approval covers a tool name and the canonical argument digest.
    Recompute the digest server-side with `digest_args`; never trust a digest sent by a client.
 7. **Tenant scope on every query.** Every read and write filters `tenant_id`. UUIDs are not
-   authorization. Only admin endpoints and the worker's `claim_next_run` may cross tenants, and
-   they must say so explicitly; the worker never returns a row to a caller. Any other
-   cross-tenant query needs an ADR first.
+   authorization. Only admin endpoints and the worker's claim queries (`claim_next_run`,
+   `claim_next_action`, `reconcile_stale_actions`) may cross tenants, and they must say so
+   explicitly; the worker never returns a row to a caller. Any other cross-tenant query needs
+   an ADR first.
 8. **No secrets in code.** Configuration comes from `ACP_*` environment variables via
    `app/core/config.py`. Do not read `os.environ` anywhere else.
 9. **No feature without tests.** Every module ships with tests; concurrency and crash behaviour

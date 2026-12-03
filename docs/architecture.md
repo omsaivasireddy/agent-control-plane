@@ -100,8 +100,9 @@ ahead of the module that needs it.
   the old one in the same transaction.
 - **OIDC claims are trusted only after verification.** Signature, issuer, audience, expiry and
   `sub` are checked; `tenant_id` and `role` must parse to a known tenant UUID and role.
-- **The worker is system code, not a caller.** Its claim query is the only cross-tenant read
-  (ADR 0005). It never serves HTTP, and everything after the claim is tenant-scoped by the run.
+- **The worker is system code, not a caller.** Its claim queries are the only cross-tenant
+  reads (ADR 0005 and ADR 0006). It never serves HTTP, and everything after a claim is scoped
+  by the run's or action's `tenant_id`.
 - **Postgres is authoritative.** If Redis is lost, correctness must be unaffected. Redis is for
   rate limits, caches and singleflight hints only (see ADR 0001).
 - **Approval is bound to content.** An approval covers a tool name plus an arguments digest. A
