@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.digest import digest_args
+from app.core.metrics import RUN_TRANSITIONS
 from app.core.run_states import ALLOWED_RUN_TRANSITIONS, RunState
 from app.core.states import ActionState
 from app.models.action import Action
@@ -452,6 +453,7 @@ async def _transition_locked(
         note=note,
     )
     await session.flush()
+    RUN_TRANSITIONS.labels(target.value).inc()
 
 
 def _append_event(

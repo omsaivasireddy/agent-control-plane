@@ -13,6 +13,7 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.metrics import BUDGET_BLOCKED
 from app.models.budget import Budget
 
 SCOPE_TENANT = "tenant"
@@ -75,6 +76,7 @@ def _raise_if_exceeded(budget: Budget | None, scope: str) -> None:
     if budget is None:
         return
     if budget.limit_actions is not None and budget.spent_actions >= budget.limit_actions:
+        BUDGET_BLOCKED.labels(scope).inc()
         raise BudgetExceeded(
             scope,
             limit_actions=budget.limit_actions,
@@ -83,6 +85,7 @@ def _raise_if_exceeded(budget: Budget | None, scope: str) -> None:
             spent_micros=budget.spent_micros,
         )
     if budget.limit_micros is not None and budget.spent_micros >= budget.limit_micros:
+        BUDGET_BLOCKED.labels(scope).inc()
         raise BudgetExceeded(
             scope,
             limit_micros=budget.limit_micros,

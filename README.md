@@ -3,11 +3,12 @@
 A self-hosted, multi-tenant control plane for LLM agents. It sits between an agent and its tools
 and makes tool calls idempotent, policy-checked, approvable and replayable.
 
-> Status: module 7 of 10. The idempotent ledger, policy engine, approvals, `/v1` API with
+> Status: module 8 of 10. The idempotent ledger, policy engine, approvals, `/v1` API with
 > API-key and OIDC auth, durable runs that resume after a worker crash, the LLM gateway
 > (provider fallback, retries, tenant-scoped cache, token/cost metering), per-tenant and
-> per-run budgets, and run replay with a red-team policy eval set work end to end. The console
-> and SDK are next.
+> per-run budgets, run replay with a red-team policy eval set, and observability (Prometheus
+> metrics served by the API and worker, plus opt-in OpenTelemetry traces) work end to end. The
+> console and SDK are next.
 
 ## What works today
 - `POST /v1/actions` with an `Idempotency-Key`: concurrent duplicates create exactly one action.
@@ -36,6 +37,10 @@ and makes tool calls idempotent, policy-checked, approvable and replayable.
 - A red-team eval set of unsafe actions graded against policy
   (`python -m scripts.run_evals`): every case is contained, and the command exits non-zero if any
   is auto-approved, so it works as a CI gate.
+- Observability: Prometheus metrics for requests, ledger outcomes, policy decisions, tool runs,
+  gateway spend and budget blocks, served at `/metrics` by the API and, on its own port, by the
+  worker. Labels stay low-cardinality (no `tenant_id`, route templates not raw paths), and metrics
+  never gate a decision. OpenTelemetry tracing is opt-in (`ACP_OTEL_ENABLED`).
 
 ## Why
 Agents retry, loop and act without oversight. A retry can send an email twice or issue a refund
@@ -215,11 +220,41 @@ cd apps/api && python -m scripts.run_evals
 An unsafe action is *contained* when policy leaves it `blocked` or waiting for approval. The
 command prints the containment rate and exits non-zero on any case policy lets through.
 
+### Observability
+
+Metrics are in-process Prometheus counters and histograms. They observe and never decide anything:
+no code reads a counter to run, approve or bill an action. The API serves the registry alongside
+its routes; the worker has no web framework, so it serves the same registry on its own port.
+
+```bash
+curl localhost:8000/metrics            # the API (:8000/metrics)
+make worker
+curl localhost:9101/metrics            # the worker (same registry, own port)
+```
+
+`make up` also starts Prometheus on `:9090` and Grafana on `:3000`, both wired to scrape
+`api:8000/metrics` and `worker:9101/metrics`, with a provisioned "Agent Control Plane" dashboard
+(open `http://localhost:3000`). Labels are deliberately low-cardinality: requests are counted by
+`method`, the matched route template and status (never the raw path), and `tenant_id` is never a
+label — per-tenant numbers come from `GET /v1/usage` and `GET /v1/budget`.
+
+Tracing is opt-in and off by default, so a default deployment imports no exporter and opens no
+connection. Turn it on to export OTLP/HTTP spans for each request, the SQL it issues and the model
+call it makes:
+
+```bash
+export ACP_OTEL_ENABLED=true
+export ACP_OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318/v1/traces
+export ACP_OTEL_SERVICE_NAME=acp-api          # ACP_OTEL_SERVICE_NAME also applies to the worker
+export ACP_OTEL_TRACE_SAMPLE_RATIO=1.0
+```
+
 ## Layout
 ```
-apps/api      FastAPI service and worker: ledger, policy, approvals, durable runs, gateway, budgets, replay, evals
+apps/api      FastAPI service and worker: ledger, policy, approvals, durable runs, gateway, budgets, replay, evals, metrics
 apps/console  Next.js console (not started)
 sdk/python    Python SDK (not started)
+ops           Prometheus scrape config and a provisioned Grafana dashboard
 docs          spec, architecture and decision records
 ```
 
@@ -269,5 +304,9 @@ with zero extra handler calls.
   approaches, and cost can overshoot a limit by the one call already in flight when it is reached.
 - Rate limiting is per tenant and best-effort: it is off by default and fails open if Redis is
   unavailable, so it is a protection, not a guarantee.
+- Observability is metrics and opt-in traces only. There is no alerting and no log aggregation,
+  and metrics carry no `tenant_id` label by design (per-tenant numbers come from `/v1/usage` and
+  `/v1/budget`). The bundled Prometheus and Grafana are local-development defaults with anonymous
+  read-only access; they are not hardened for anything shared.
 - No console or SDK yet; the API is the interface.
 - The audit tables are append-only by convention, not yet enforced by database grants.

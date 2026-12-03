@@ -13,6 +13,7 @@ from typing import Any
 from sqlalchemy import case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.metrics import POLICY_DECISIONS
 from app.core.policy import DEFAULT_AMOUNT_FIELD, DEFAULT_POLICY_MODE, PolicyMode
 from app.models.policy import Policy
 
@@ -41,6 +42,7 @@ async def evaluate_policy(
     ).scalar_one_or_none()
 
     if policy is None:
+        POLICY_DECISIONS.labels(DEFAULT_POLICY_MODE.value).inc()
         return PolicyDecision(
             mode=DEFAULT_POLICY_MODE,
             policy_id=None,
@@ -62,6 +64,7 @@ async def evaluate_policy(
             mode = PolicyMode.REQUIRE_APPROVAL
             reason = f"policy {policy.id}: amount {amount} exceeds cap {policy.max_amount}"
 
+    POLICY_DECISIONS.labels(mode.value).inc()
     return PolicyDecision(mode=mode, policy_id=policy.id, reason=reason)
 
 

@@ -1,0 +1,17 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # The API serves the registry at /metrics alongside its own routes.
+  - job_name: acp-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"]
+
+  # The worker has no web framework, so it serves the same registry on its own port. The
+  # target is down while the worker is not running (it is an opt-in compose profile).
+  - job_name: acp-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["worker:9101"]

@@ -9,10 +9,12 @@ built-ins needed for the current demo and tests.
 """
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from app.core.config import settings
+from app.core.metrics import TOOL_DURATION, TOOL_EXECUTIONS
 from app.core.tooling import ToolContext, ToolResult
 from app.gateway.handler import llm_complete
 
@@ -49,18 +51,30 @@ async def invoke_tool(
 ) -> ToolResult:
     handler = _HANDLERS.get(tool)
     if handler is None:
+        TOOL_EXECUTIONS.labels(tool, "unregistered").inc()
         raise ToolNotRegistered(f"no handler registered for tool {tool!r}")
 
-    async with asyncio.timeout(settings.tool_timeout_seconds):
-        raw = await handler(args, context)
+    started = time.perf_counter()
+    try:
+        async with asyncio.timeout(settings.tool_timeout_seconds):
+            raw = await handler(args, context)
+    except Exception:
+        TOOL_EXECUTIONS.labels(tool, "error").inc()
+        raise
+    finally:
+        TOOL_DURATION.labels(tool).observe(time.perf_counter() - started)
 
     if isinstance(raw, ToolResult):
-        return raw
-    if isinstance(raw, Mapping):
-        return ToolResult(payload=dict(raw))
-    raise InvalidToolResult(
-        f"handler for {tool!r} returned {type(raw).__name__}, expected an object"
-    )
+        result = raw
+    elif isinstance(raw, Mapping):
+        result = ToolResult(payload=dict(raw))
+    else:
+        TOOL_EXECUTIONS.labels(tool, "error").inc()
+        raise InvalidToolResult(
+            f"handler for {tool!r} returned {type(raw).__name__}, expected an object"
+        )
+    TOOL_EXECUTIONS.labels(tool, "ok").inc()
+    return result
 
 
 async def _echo(

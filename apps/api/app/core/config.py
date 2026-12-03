@@ -63,6 +63,17 @@ class Settings(BaseSettings):
     rate_limit_requests: int = Field(default=600, ge=1)
     rate_limit_window_seconds: int = Field(default=60, ge=1)
 
+    # Observability. Prometheus metrics are always on (cheap and in-process) and are served at
+    # /metrics; the worker serves the same registry on its own port so Prometheus can scrape it.
+    # Tracing is opt-in: spans are exported over OTLP only when enabled with an endpoint.
+    metrics_enabled: bool = True
+    worker_metrics_enabled: bool = True
+    worker_metrics_port: int = Field(default=9101, ge=1, le=65535)
+    otel_enabled: bool = False
+    otel_service_name: str = "acp-api"
+    otel_exporter_otlp_endpoint: str | None = None
+    otel_trace_sample_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
+
     @model_validator(mode="after")
     def _lease_outlives_handlers(self) -> "Settings":
         if self.tool_timeout_seconds <= 0:

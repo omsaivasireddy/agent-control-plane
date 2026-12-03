@@ -25,6 +25,10 @@ apps/api  (FastAPI)  ------>  Postgres  (source of truth)  <------  workers/ (ru
     +--> rate limiter (module 6): best-effort submission limit, fails open
              |
              +--> Redis (counters only; loss fails open; never a correctness gate)
+
+    +--> observability (module 8): Prometheus registry at /metrics (api and worker)
+             |                        opt-in OpenTelemetry traces over OTLP/HTTP
+             +--> Prometheus --> Grafana (local compose; observe only, never gates)
 ```
 
 Planned later: `apps/console` (Next.js) reads the API, and `sdk/python` wraps submission in a
@@ -34,15 +38,16 @@ Planned later: `apps/console` (Next.js) reads the API, and `sdk/python` wraps su
 
 | Path | Responsibility | Status |
 |---|---|---|
-| `apps/api/app/core` | Settings from `ACP_*` env vars, async engine, session factory, primitives: `security` (API keys), `oidc` (JWT), `policy`, `states`, `run_states`, `roles`, `tooling` (handler context/usage), `ratelimit` (best-effort, fails open) | module 1 + 2 + 3 + 4 + 5 + 6 |
+| `apps/api/app/core` | Settings from `ACP_*` env vars, async engine, session factory, primitives: `security` (API keys), `oidc` (JWT), `policy`, `states`, `run_states`, `roles`, `tooling` (handler context/usage), `ratelimit` (best-effort, fails open), `metrics` (Prometheus registry, observe-only), `tracing` (opt-in OTel) | module 1 + 2 + 3 + 4 + 5 + 6 + 8 |
 | `apps/api/app/models` | SQLAlchemy 2.0 models; one module per aggregate | tenants, runs, run_events, actions, action_events, api_keys, policies, approvals, gateway_calls, budgets |
 | `apps/api/app/routers` | HTTP surface; validation and auth only, no business rules | `/v1` actions, runs, usage, budget, auth, admin |
 | `apps/api/app/services` | `ledger`, `policy`, `approvals`, `submission`, `credentials`, `runs`, `execution`, `usage`, `budgets`, `replay`; all state transitions live here | module 1 + 2 + 3 + 4 + 5 + 6 + 7 |
 | `apps/api/app/gateway` | Provider adapters, ordered fallback, retries, tenant-scoped response cache, pricing and the `llm.complete` handler | module 5: LLM gateway |
 | `apps/api/app/evals` | The red-team catalog of unsafe actions and the harness that grades policy on it (offline, no worker) | module 7: Replay and evals |
-| `apps/api/app/workers` | Run and standalone-action claim, leases, execution, budget reservation and the in-process tool registry | module 4 + 5 + 6 |
+| `apps/api/app/workers` | Run and standalone-action claim, leases, execution, budget reservation, the in-process tool registry and a small metrics HTTP server on its own port | module 4 + 5 + 6 + 8 |
 | `apps/console` | Run timeline, approval queue, cost charts | not started |
 | `sdk/python` | `@governed_tool` decorator over the submit API | not started |
+| `ops/` | Prometheus scrape config and a provisioned Grafana datasource + dashboard for the local compose stack | module 8: Observability |
 
 ## Data model
 
@@ -178,6 +183,25 @@ needs it.
    action is a miss. The runner prints the containment rate and exits non-zero on any miss, so
    the set can gate CI.
 
+## Observability path
+
+1. The API serves the process registry at `GET /metrics`; the worker serves the same registry
+   from a background HTTP server on its own port (`ACP_WORKER_METRICS_PORT`, default `9101`),
+   because it has no web framework. Prometheus scrapes both (`ops/prometheus/prometheus.yml`).
+2. A middleware times every request and counts it by `method`, matched route template and status.
+   Using the template (`/v1/actions/{action_id}`) keeps path parameters out of the label space,
+   and the scrape endpoint itself is skipped.
+3. Domain counters are incremented inside the code that owns each decision: submit outcomes in
+   the ledger, transitions in `transition_action`/`_transition_locked`, policy modes in the policy
+   service, tool outcomes and durations in `invoke_tool`, billing in `record_gateway_usage`, and
+   budget blocks in `reserve_budget_action`.
+4. Metrics only observe. Nothing reads a counter to decide anything, so a lost Prometheus cannot
+   change whether an action runs.
+5. When `ACP_OTEL_ENABLED` is set, `init_tracing` installs a tracer provider with an OTLP/HTTP
+   exporter and instruments FastAPI, SQLAlchemy and httpx, so one request's HTTP span, SQL spans
+   and provider call share a trace. When it is unset, nothing is imported and nothing runs
+   (ADR 0010).
+
 ## Trust boundaries
 
 - **Agent is untrusted.** It may retry, lie, loop, or send stale arguments. Nothing it sends is
@@ -204,6 +228,9 @@ needs it.
 - **A replay cannot escalate capability.** Replay overrides touch step arguments only, never a
   step's tool, and the replayed plan runs through the same policy and approvals as any other run
   (ADR 0009).
+- **Observability cannot decide.** Metrics are read-only and labelled without tenant identity;
+  tracing is off unless enabled. Neither is ever consulted to run, approve or bill an action, so
+  the observability stack is never a correctness dependency (ADR 0010).
 - **Tool handlers may not be idempotent.** The control plane reduces duplicate execution; it
   cannot promise exactly-once for a handler that is not idempotent.
 
@@ -231,6 +258,8 @@ needs it.
 | Replay submitted with a reused key and a different plan | `409` conflict; the existing run is not silently returned |
 | Replay names a step the source run does not have | `400`; no run is created |
 | Replay targets another tenant's run | `404`; the caller's tenant gains no run |
+| Prometheus, Grafana or the collector is unavailable | No effect on requests or workers; series are simply not scraped or exported |
+| Metrics or tracing is disabled | No effect; the API and worker behave identically, just without telemetry |
 
 ## Non-goals
 

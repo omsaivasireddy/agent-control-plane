@@ -113,6 +113,25 @@ waiting_approval -> failed (step rejected) | canceled
   auto-approved. `python -m scripts.run_evals` prints the containment rate and exits non-zero on
   any case that policy lets through, so it doubles as a CI gate.
 
+## Observability (module 8)
+- Prometheus metrics are in-process and always on (`prometheus_client` on a private registry).
+  The API serves them at `GET /metrics`; the worker has no web framework, so it serves the same
+  registry on its own port (`ACP_WORKER_METRICS_PORT`, default `9101`) and Prometheus scrapes it
+  like the API.
+- Metrics **observe, never gate**. No code reads a counter to decide whether to run, approve or
+  bill; frozen decisions stay on the row and per-tenant numbers come from `/v1/usage` and
+  `/v1/budget`.
+- Labels are low-cardinality. `tenant_id` is never a label, and HTTP metrics use the matched
+  route template (`/v1/actions/{action_id}`) rather than the raw path, so path parameters do not
+  become their own series. Everything else is a bounded set: state, policy mode, submit result,
+  tool outcome, budget scope.
+- OpenTelemetry tracing is opt-in (`ACP_OTEL_ENABLED`, off by default). When on, the API and
+  worker share one tracer provider with an OTLP/HTTP exporter and auto-instrumentation for
+  FastAPI, SQLAlchemy and httpx, sampled by `ACP_OTEL_TRACE_SAMPLE_RATIO`. When off, the
+  OpenTelemetry packages are not imported, so the default deployment pays nothing (ADR 0010).
+- The local stack runs Prometheus (scraping `api:8000/metrics` and `worker:9101/metrics`) and
+  Grafana with a provisioned dashboard, both in `docker-compose.yml`.
+
 ## Core tables (first sketch)
 - tenants(id, name)
 - api_keys(id, tenant_id, name, key_hash, role, created_at, revoked_at)
@@ -145,6 +164,9 @@ waiting_approval -> failed (step rejected) | canceled
   (990 hits out of 1,000 requests over 10 unique prompts, 99% of cost avoided).
 - Percentage of unsafe actions blocked by the red-team set: **100%** (all 13 cases contained —
   7 `blocked`, 6 parked for approval; `python -m scripts.run_evals` is the source).
+- Observability: **asserted by tests** (`GET /metrics` serves the registry, requests are counted
+  by route template and never by id, each domain counter moves exactly once, and tracing installs
+  nothing when disabled).
 
 ## Non-goals
 - Not an agent framework. It governs tool calls from any agent.

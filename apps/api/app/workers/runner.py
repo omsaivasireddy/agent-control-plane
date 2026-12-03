@@ -27,9 +27,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
 from app.core.db import SessionLocal, engine
+from app.core.metrics import serve_metrics
 from app.core.run_states import RunState
 from app.core.states import ActionState
 from app.core.tooling import ToolContext
+from app.core.tracing import init_tracing, shutdown_tracing
 from app.gateway.runtime import close_gateway
 from app.services.budgets import (
     BudgetExceeded,
@@ -518,6 +520,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 async def _main(args: argparse.Namespace) -> None:
     worker = (args.worker_id or resolve_worker_id())[:100]
+    init_tracing(None, engine, settings.otel_service_name)
     try:
         if args.once:
             while True:
@@ -528,6 +531,7 @@ async def _main(args: argparse.Namespace) -> None:
         else:
             await run_forever(SessionLocal, worker_id=worker)
     finally:
+        shutdown_tracing()
         await close_gateway()
         await engine.dispose()
 
@@ -538,6 +542,10 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     args = build_parser().parse_args()
+    # A long-lived worker exposes its own scrape endpoint; a ``--once`` run does not, since it
+    # starts a background thread and then exits immediately.
+    if settings.metrics_enabled and settings.worker_metrics_enabled and not args.once:
+        serve_metrics(settings.worker_metrics_port)
     asyncio.run(_main(args))
 
 

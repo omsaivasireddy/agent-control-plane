@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.metrics import GATEWAY_CALLS, GATEWAY_COST, GATEWAY_TOKENS
 from app.core.tooling import ToolUsage
 from app.models.gateway_call import GatewayCall
 
@@ -64,6 +65,15 @@ async def record_gateway_usage(
         .returning(GatewayCall.id)
     )
     inserted_id = (await session.execute(statement)).scalar_one_or_none()
+    if inserted_id is not None:
+        # Only a newly inserted row is billed, so a late duplicate result must not double-count.
+        GATEWAY_CALLS.labels(
+            usage.provider, usage.model or "unknown", str(usage.cached).lower()
+        ).inc()
+        GATEWAY_TOKENS.labels(usage.provider, "input").inc(usage.input_tokens or 0)
+        GATEWAY_TOKENS.labels(usage.provider, "output").inc(usage.output_tokens or 0)
+        if usage.cost_micros:
+            GATEWAY_COST.labels(usage.provider).inc(usage.cost_micros)
     return inserted_id is not None
 
 

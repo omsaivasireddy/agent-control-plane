@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.digest import digest_args
+from app.core.metrics import ACTION_TRANSITIONS, ACTIONS_SUBMITTED
 from app.core.states import ALLOWED_TRANSITIONS, ActionState
 from app.models.action import Action
 from app.models.action_event import ActionEvent
@@ -105,6 +106,7 @@ async def submit_action(
         action = await session.get(Action, inserted_id)
         if action is None:  # pragma: no cover - the row was inserted in this transaction
             raise LedgerError("inserted action disappeared before it could be read")
+        ACTIONS_SUBMITTED.labels("created").inc()
         return SubmitResult(action=action, created=True)
 
     existing = (
@@ -118,9 +120,11 @@ async def submit_action(
     if existing is None:  # pragma: no cover - conflicting row was rolled back
         raise LedgerError("idempotency key conflict without a visible row; retry the submit")
     if existing.tool != tool or existing.args_digest != digest:
+        ACTIONS_SUBMITTED.labels("conflict").inc()
         raise IdempotencyConflict(
             "idempotency key was already used with a different tool or arguments"
         )
+    ACTIONS_SUBMITTED.labels("duplicate").inc()
     return SubmitResult(action=existing, created=False)
 
 
@@ -168,6 +172,7 @@ async def transition_action(
         note=note,
     )
     await session.flush()
+    ACTION_TRANSITIONS.labels(target.value).inc()
     return action
 
 
