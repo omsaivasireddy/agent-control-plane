@@ -3,12 +3,12 @@
 A self-hosted, multi-tenant control plane for LLM agents. It sits between an agent and its tools
 and makes tool calls idempotent, policy-checked, approvable and replayable.
 
-> Status: module 8 of 10. The idempotent ledger, policy engine, approvals, `/v1` API with
+> Status: module 9 of 10. The idempotent ledger, policy engine, approvals, `/v1` API with
 > API-key and OIDC auth, durable runs that resume after a worker crash, the LLM gateway
 > (provider fallback, retries, tenant-scoped cache, token/cost metering), per-tenant and
-> per-run budgets, run replay with a red-team policy eval set, and observability (Prometheus
-> metrics served by the API and worker, plus opt-in OpenTelemetry traces) work end to end. The
-> console and SDK are next.
+> per-run budgets, run replay with a red-team policy eval set, observability (Prometheus
+> metrics served by the API and worker, plus opt-in OpenTelemetry traces), and the Python SDK
+> (`GovernedClient` + `@governed_tool`) work end to end. The console is next.
 
 ## What works today
 - `POST /v1/actions` with an `Idempotency-Key`: concurrent duplicates create exactly one action.
@@ -41,6 +41,10 @@ and makes tool calls idempotent, policy-checked, approvable and replayable.
   gateway spend and budget blocks, served at `/metrics` by the API and, on its own port, by the
   worker. Labels stay low-cardinality (no `tenant_id`, route templates not raw paths), and metrics
   never gate a decision. OpenTelemetry tracing is opt-in (`ACP_OTEL_ENABLED`).
+- Python SDK: `GovernedClient` submits, reads and polls actions, and `@governed_tool` turns a
+  typed function into a governed call. A decorated body never runs locally; a fresh idempotency
+  key is reused across the SDK's own retries; a pending approval is surfaced instead of waited
+  on.
 
 ## Why
 Agents retry, loop and act without oversight. A retry can send an email twice or issue a refund
@@ -109,6 +113,36 @@ identity provider. Signature, issuer, audience and expiry are verified against t
 Tokens must carry `sub`, plus `tenant_id` and `role` claims (claim names configurable with
 `ACP_OIDC_TENANT_CLAIM` and `ACP_OIDC_ROLE_CLAIM`); `role` must be one of the four roles.
 Leave the three variables unset and only API keys are accepted.
+
+### Python SDK
+
+```bash
+pip install -e "sdk/python[dev]"
+```
+
+```python
+from acp_sdk import ApprovalRequired, GovernedClient, governed_tool
+
+client = GovernedClient("http://localhost:8000", api_key)
+
+@governed_tool(client, tool="email.send")
+def send_email(to: str, subject: str, body: str = "") -> None:
+    """Describe the tool. This body is a schema; it does not run."""
+
+send_email("ops@example.com", "Deploy finished")
+```
+
+The decorator binds the function's arguments (defaults included) into the action payload and
+submits it with a fresh `Idempotency-Key`. The SDK's own transport/5xx retries reuse that key; a
+caller retrying across processes passes `idempotency_key=` to `client.execute` so the ledger
+returns the first action. The call polls `approved`/`running` until terminal and returns the
+result.
+
+A `pending` action raises `ApprovalRequired` carrying the action id and digest — the SDK never
+waits for a human. `blocked`, `rejected`, `failed` and `unknown` raise their typed errors.
+`async def` tools work too; the blocking client runs in a thread. The body is never executed
+locally: run `make worker` with a handler for the tool, exactly as for any other action. See ADR
+0011 for why keys are per call.
 
 ### Durable runs
 
@@ -253,7 +287,7 @@ export ACP_OTEL_TRACE_SAMPLE_RATIO=1.0
 ```
 apps/api      FastAPI service and worker: ledger, policy, approvals, durable runs, gateway, budgets, replay, evals, metrics
 apps/console  Next.js console (not started)
-sdk/python    Python SDK (not started)
+sdk/python    Python SDK: GovernedClient and @governed_tool over the /v1 API
 ops           Prometheus scrape config and a provisioned Grafana dashboard
 docs          spec, architecture and decision records
 ```
@@ -308,5 +342,6 @@ with zero extra handler calls.
   and metrics carry no `tenant_id` label by design (per-tenant numbers come from `/v1/usage` and
   `/v1/budget`). The bundled Prometheus and Grafana are local-development defaults with anonymous
   read-only access; they are not hardened for anything shared.
-- No console or SDK yet; the API is the interface.
+- The SDK covers governed actions (submit, poll, decide, execute); run creation and replay are
+  still REST calls. The console is not started.
 - The audit tables are append-only by convention, not yet enforced by database grants.

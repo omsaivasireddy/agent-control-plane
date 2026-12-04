@@ -35,10 +35,16 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install
-        run: pip install -e "apps/api[dev]"
+        run: |
+          pip install -e "apps/api[dev]"
+          pip install -e "sdk/python[dev]"
       - name: Lint
-        run: cd apps/api && ruff check .
+        run: |
+          (cd apps/api && ruff check .)
+          (cd sdk/python && ruff check .)
       - name: Migrate
         run: cd apps/api && alembic upgrade head
       - name: Test
         run: cd apps/api && pytest -q
+      - name: Test SDK
+        run: cd sdk/python && pytest -q

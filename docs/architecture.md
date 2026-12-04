@@ -31,8 +31,8 @@ apps/api  (FastAPI)  ------>  Postgres  (source of truth)  <------  workers/ (ru
              +--> Prometheus --> Grafana (local compose; observe only, never gates)
 ```
 
-Planned later: `apps/console` (Next.js) reads the API, and `sdk/python` wraps submission in a
-`@governed_tool` decorator.
+Planned later: `apps/console` (Next.js) reads the API. The Python SDK lives in `sdk/python` and
+wraps action submission in a `@governed_tool` decorator (module 9).
 
 ## Components
 
@@ -46,7 +46,7 @@ Planned later: `apps/console` (Next.js) reads the API, and `sdk/python` wraps su
 | `apps/api/app/evals` | The red-team catalog of unsafe actions and the harness that grades policy on it (offline, no worker) | module 7: Replay and evals |
 | `apps/api/app/workers` | Run and standalone-action claim, leases, execution, budget reservation, the in-process tool registry and a small metrics HTTP server on its own port | module 4 + 5 + 6 + 8 |
 | `apps/console` | Run timeline, approval queue, cost charts | not started |
-| `sdk/python` | `@governed_tool` decorator over the submit API | not started |
+| `sdk/python` | `GovernedClient` over `/v1/actions` (submit, read, decide, poll) and the `@governed_tool` decorator; no database access and no local tool execution | module 9: Python SDK |
 | `ops/` | Prometheus scrape config and a provisioned Grafana datasource + dashboard for the local compose stack | module 8: Observability |
 
 ## Data model
@@ -111,6 +111,21 @@ needs it.
    the side effect is real.
 4. A crash leaves the action `running`; reconciliation moves it to `unknown` when the lease
    expires and never re-executes it.
+
+## SDK path
+
+1. `GovernedClient.submit_action` posts `tool`, `args` and an `Idempotency-Key` to
+   `POST /v1/actions`. The key is a fresh `uuid4` unless the caller supplied one.
+2. `@governed_tool` binds the decorated function's signature, applies defaults and requires the
+   arguments to be JSON-serializable. The function body is never called; it declares the payload.
+3. `execute` generates one key and keeps it across its own transport and 5xx retries, so a retry
+   returns the first action rather than creating a second one. A `pending` action raises
+   `ApprovalRequired` with the id and digest; the SDK never waits for a human.
+4. `approved` and `running` are polled with `GET /v1/actions/{id}` until terminal or the wait
+   budget expires. `succeeded` returns the result; `blocked`, `rejected`, `failed` and `unknown`
+   raise typed errors that carry the action.
+5. The SDK is synchronous; an async decorated function runs the blocking call through
+   `asyncio.to_thread`, so the caller's event loop is free.
 
 ## Gateway path
 
@@ -206,6 +221,10 @@ needs it.
 
 - **Agent is untrusted.** It may retry, lie, loop, or send stale arguments. Nothing it sends is
   trusted to be unique or safe.
+- **The SDK is a client, not a second execution path.** A decorated function body never runs
+  locally; the call submits an action and reads the outcome. The SDK holds the caller's bearer
+  credential in memory, never logs it, and uses a per-call idempotency key that its own retries
+  reuse (ADR 0011).
 - **API keys are hashed.** Only the SHA-256 hash is stored; the raw key is shown once and never
   logged. A revoked key fails authentication immediately. Rotation issues a new key and revokes
   the old one in the same transaction.
@@ -260,6 +279,10 @@ needs it.
 | Replay targets another tenant's run | `404`; the caller's tenant gains no run |
 | Prometheus, Grafana or the collector is unavailable | No effect on requests or workers; series are simply not scraped or exported |
 | Metrics or tracing is disabled | No effect; the API and worker behave identically, just without telemetry |
+| SDK submit hits a transport error or 5xx | Retried with the same idempotency key, so the ledger returns the original action |
+| SDK action needs approval | `ApprovalRequired` with the action id and digest; the SDK never blocks on a human |
+| SDK polling expires | `GovernedToolTimeout` with the last observed action; the action is not canceled or replayed |
+| SDK cannot reach the API | `ClientTransportError` after bounded retries; no credential is logged |
 
 ## Non-goals
 

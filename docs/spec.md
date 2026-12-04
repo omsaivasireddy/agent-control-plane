@@ -132,6 +132,22 @@ waiting_approval -> failed (step rejected) | canceled
 - The local stack runs Prometheus (scraping `api:8000/metrics` and `worker:9101/metrics`) and
   Grafana with a provisioned dashboard, both in `docker-compose.yml`.
 
+## Python SDK (module 9)
+- `GovernedClient` wraps `/v1/actions`: submit, read, approve/reject and poll. The SDK never
+  executes a tool; the worker's handler registry does, so policy, approvals, budgets and the audit
+  trail apply unchanged.
+- `@governed_tool` turns a typed function into a governed tool call. The function body is a
+  schema and is never run locally; its bound arguments (with defaults) become the action's
+  `args`.
+- Each invocation generates a fresh `Idempotency-Key`, and the SDK reuses it across its own
+  transport/5xx retries. A caller retrying across processes passes an explicit key, so two
+  legitimate identical calls stay two actions while a retry stays one (ADR 0011).
+- `execute` raises `ApprovalRequired` immediately for a `pending` action, carrying the action id
+  and `args_digest`; it polls `approved`/`running` until terminal or a timeout, and raises typed
+  errors for `blocked`, `rejected`, `failed` and `unknown`.
+- The client is synchronous; a decorated `async def` runs the blocking call in a thread. The
+  caller supplies the API key; the SDK never reads it from the environment and never logs it.
+
 ## Core tables (first sketch)
 - tenants(id, name)
 - api_keys(id, tenant_id, name, key_hash, role, created_at, revoked_at)
@@ -167,6 +183,9 @@ waiting_approval -> failed (step rejected) | canceled
 - Observability: **asserted by tests** (`GET /metrics` serves the registry, requests are counted
   by route template and never by id, each domain counter moves exactly once, and tracing installs
   nothing when disabled).
+- Python SDK: **asserted by tests** (bound arguments become the payload, each call carries a key,
+  a transport retry reuses it, approval is surfaced with the digest, and a decorated body never
+  executes locally).
 
 ## Non-goals
 - Not an agent framework. It governs tool calls from any agent.

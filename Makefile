@@ -14,6 +14,8 @@ migrate:
 
 test:
 	cd apps/api && pytest -q
+	cd sdk/python && pytest -q
 
 lint:
 	cd apps/api && ruff check .
+	cd sdk/python && ruff check .
