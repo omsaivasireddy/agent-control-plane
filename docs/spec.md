@@ -148,6 +148,20 @@ waiting_approval -> failed (step rejected) | canceled
 - The client is synchronous; a decorated `async def` runs the blocking call in a thread. The
   caller supplies the API key; the SDK never reads it from the environment and never logs it.
 
+## Console (module 10)
+- `apps/console` is a Next.js App Router app. Its server components call `/v1` with
+  `ACP_API_KEY`; the browser never receives the key (ADR 0012). One deployment shows one tenant.
+- Pages: overview (spend, pending approvals, recent runs, 7-day cost), runs (keyset-paginated
+  list), run timeline (`GET /v1/runs/{id}` plus each step's `GET /v1/actions/{id}` for args and
+  result), approvals (`GET /v1/actions?state=pending`, decide with the displayed `args_digest`),
+  and usage & cost.
+- `/v1/usage` aggregates one window, so the cost series is assembled from one request per UTC day.
+  No time-series endpoint or second aggregation path is added for the console.
+- Approve/reject is a server action. It recomputes nothing client-side: it posts the digest the
+  approver saw, and the API remains the authority on whether it matches.
+- Every page is `force-dynamic`; a build needs no API, no key and no database. Errors render as a
+  panel that distinguishes a missing key, a `403`, and an unreachable API.
+
 ## Core tables (first sketch)
 - tenants(id, name)
 - api_keys(id, tenant_id, name, key_hash, role, created_at, revoked_at)
@@ -186,6 +200,10 @@ waiting_approval -> failed (step rejected) | canceled
 - Python SDK: **asserted by tests** (bound arguments become the payload, each call carries a key,
   a transport retry reuses it, approval is surfaced with the digest, and a decorated body never
   executes locally).
+- Console: **asserted by tests** (`npm test` covers micro-USD/percentage/UTC formatting, chart
+  scaling, the bearer-and-`no-store` API client, and a decision carrying the reviewed digest;
+  `next build` compiles every route, and a seeded run through the live console rendered the
+  timeline, queue and cost pages).
 
 ## Non-goals
 - Not an agent framework. It governs tool calls from any agent.

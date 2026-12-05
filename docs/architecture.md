@@ -17,6 +17,10 @@ apps/api  (FastAPI)  ------>  Postgres  (source of truth)  <------  workers/ (ru
     |  routers: /v1 actions, runs, usage, budget, auth, admin  claim runs/actions, execute steps
     |  services: submission -> ledger + policy + approvals; budgets gate execution
     |
+    +--> console (module 10): Next.js server components read /v1 with a server-side key
+    |        |
+    |        +--> browser (no API key; HTML and server actions only)
+    |
     +--> gateway (module 5): provider routing, retries, cache, usage metering
     |        |
     |        +--> Redis (cache only; loss degrades to a miss)
@@ -31,8 +35,9 @@ apps/api  (FastAPI)  ------>  Postgres  (source of truth)  <------  workers/ (ru
              +--> Prometheus --> Grafana (local compose; observe only, never gates)
 ```
 
-Planned later: `apps/console` (Next.js) reads the API. The Python SDK lives in `sdk/python` and
-wraps action submission in a `@governed_tool` decorator (module 9).
+`apps/console` (Next.js) is the human surface: it reads the API on the server and never holds
+business rules of its own. The Python SDK lives in `sdk/python` and wraps action submission in a
+`@governed_tool` decorator (module 9).
 
 ## Components
 
@@ -45,7 +50,7 @@ wraps action submission in a `@governed_tool` decorator (module 9).
 | `apps/api/app/gateway` | Provider adapters, ordered fallback, retries, tenant-scoped response cache, pricing and the `llm.complete` handler | module 5: LLM gateway |
 | `apps/api/app/evals` | The red-team catalog of unsafe actions and the harness that grades policy on it (offline, no worker) | module 7: Replay and evals |
 | `apps/api/app/workers` | Run and standalone-action claim, leases, execution, budget reservation, the in-process tool registry and a small metrics HTTP server on its own port | module 4 + 5 + 6 + 8 |
-| `apps/console` | Run timeline, approval queue, cost charts | not started |
+| `apps/console` | Next.js App Router console: overview, cursor-paginated runs, per-step run timeline, approval queue with digest-bound decisions, usage and cost charts; server components use a server-only API key | module 10: Console UI |
 | `sdk/python` | `GovernedClient` over `/v1/actions` (submit, read, decide, poll) and the `@governed_tool` decorator; no database access and no local tool execution | module 9: Python SDK |
 | `ops/` | Prometheus scrape config and a provisioned Grafana datasource + dashboard for the local compose stack | module 8: Observability |
 
@@ -126,6 +131,23 @@ needs it.
    raise typed errors that carry the action.
 5. The SDK is synchronous; an async decorated function runs the blocking call through
    `asyncio.to_thread`, so the caller's event loop is free.
+
+## Console path
+
+1. The Next.js server components call `/v1` with `ACP_API_KEY` and `ACP_API_URL`; the browser
+   only receives rendered HTML. There is no browser-side API client and no key in the bundle
+   (ADR 0012).
+2. The overview fetches usage, the tenant budget, recent runs, pending actions and seven daily
+   usage windows concurrently; the runs list uses keyset pagination; a run page loads the run and
+   then each step's action for args and result. A missing action is shown as "not created", not
+   hidden.
+3. The approval queue reads `state=pending`, displays the server-provided `args_digest`, and
+   posts a server action with that digest. The API compares it to the stored digest; the console
+   never trusts or recomputes a client digest.
+4. `/v1/usage` aggregates one window, so the charts issue one request per UTC day and sum nothing
+   themselves. No console-only aggregation endpoint exists.
+5. Every page is `force-dynamic`; failures render an error panel that distinguishes a missing
+   key, a rejected role and an unreachable API.
 
 ## Gateway path
 
@@ -250,6 +272,10 @@ needs it.
 - **Observability cannot decide.** Metrics are read-only and labelled without tenant identity;
   tracing is off unless enabled. Neither is ever consulted to run, approve or bill an action, so
   the observability stack is never a correctness dependency (ADR 0010).
+- **The console key stays on the server.** `apps/console` reads `/v1` from server components and
+  server actions; the browser never receives the key. One deployment represents one tenant, and
+  the console adds no identity of its own, so it must sit behind the operator's own access
+  control if it is exposed (ADR 0012).
 - **Tool handlers may not be idempotent.** The control plane reduces duplicate execution; it
   cannot promise exactly-once for a handler that is not idempotent.
 
@@ -283,6 +309,9 @@ needs it.
 | SDK action needs approval | `ApprovalRequired` with the action id and digest; the SDK never blocks on a human |
 | SDK polling expires | `GovernedToolTimeout` with the last observed action; the action is not canceled or replayed |
 | SDK cannot reach the API | `ClientTransportError` after bounded retries; no credential is logged |
+| Console key is missing or rejected | The page renders a configuration/`401`/`403` panel; no API call leaves the server without a key |
+| Console asks for another tenant's run | The API returns `404`; the console renders its not-found page |
+| Console API is unreachable | The page renders an error panel; the shell still loads |
 
 ## Non-goals
 

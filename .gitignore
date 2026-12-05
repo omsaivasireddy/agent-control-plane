@@ -7,4 +7,6 @@ __pycache__/
 *.egg-info/
 node_modules/
 .next/
+*.tsbuildinfo
+coverage/
 .DS_Store

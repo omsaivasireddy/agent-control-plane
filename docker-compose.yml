@@ -63,6 +63,21 @@ services:
       redis:
         condition: service_healthy
 
+  console:
+    build: ./apps/console
+    # Opt-in: `ACP_CONSOLE_API_KEY=acp_... make console`. The key is read by the Next.js
+    # server, never shipped to the browser; without it the console renders a configuration
+    # error instead of failing to start.
+    profiles: ["console"]
+    environment:
+      ACP_API_URL: http://api:8000
+      ACP_API_KEY: ${ACP_CONSOLE_API_KEY:-}
+      ACP_CONSOLE_TITLE: ${ACP_CONSOLE_TITLE:-Agent Control Plane}
+    ports:
+      - "3001:3001"
+    depends_on:
+      - api
+
   # Observability is local-only. Prometheus scrapes the API at /metrics on :8000 and the worker
   # on its own :9101 port; Grafana reads Prometheus and loads a provisioned dashboard. Neither
   # touches Postgres, so they never interfere with the test suite.

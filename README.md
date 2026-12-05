@@ -3,12 +3,13 @@
 A self-hosted, multi-tenant control plane for LLM agents. It sits between an agent and its tools
 and makes tool calls idempotent, policy-checked, approvable and replayable.
 
-> Status: module 9 of 10. The idempotent ledger, policy engine, approvals, `/v1` API with
+> Status: module 10 of 10. The idempotent ledger, policy engine, approvals, `/v1` API with
 > API-key and OIDC auth, durable runs that resume after a worker crash, the LLM gateway
 > (provider fallback, retries, tenant-scoped cache, token/cost metering), per-tenant and
 > per-run budgets, run replay with a red-team policy eval set, observability (Prometheus
-> metrics served by the API and worker, plus opt-in OpenTelemetry traces), and the Python SDK
-> (`GovernedClient` + `@governed_tool`) work end to end. The console is next.
+> metrics served by the API and worker, plus opt-in OpenTelemetry traces), the Python SDK
+> (`GovernedClient` + `@governed_tool`) and the Next.js console (run timeline, approval
+> queue, cost charts) work end to end.
 
 ## What works today
 - `POST /v1/actions` with an `Idempotency-Key`: concurrent duplicates create exactly one action.
@@ -45,6 +46,10 @@ and makes tool calls idempotent, policy-checked, approvable and replayable.
   typed function into a governed call. A decorated body never runs locally; a fresh idempotency
   key is reused across the SDK's own retries; a pending approval is surfaced instead of waited
   on.
+- Console: a server-rendered Next.js UI with an overview, a cursor-paginated run list, a run
+  timeline (each step's action, arguments and result), an approval queue that approves or
+  rejects against the reviewed digest, and usage/cost charts built from `/v1/usage` and
+  `/v1/budget`.
 
 ## Why
 Agents retry, loop and act without oversight. A retry can send an email twice or issue a refund
@@ -143,6 +148,30 @@ waits for a human. `blocked`, `rejected`, `failed` and `unknown` raise their typ
 `async def` tools work too; the blocking client runs in a thread. The body is never executed
 locally: run `make worker` with a handler for the tool, exactly as for any other action. See ADR
 0011 for why keys are per call.
+
+### Console
+
+The console is a Next.js app that reads `/v1` on the server, so the API key never reaches the
+browser. It is one tenant per deployment: the key in `ACP_API_KEY` decides which tenant is
+shown.
+
+```bash
+cd apps/console
+npm install
+ACP_API_URL=http://localhost:8000 ACP_API_KEY=acp_... npm run dev
+```
+
+Open `http://localhost:3001`. An `approver` or `admin` key can decide actions; a `viewer` key can
+read every page. With Docker Compose:
+
+```bash
+ACP_CONSOLE_API_KEY=acp_... make console
+```
+
+The compose service talks to `http://api:8000` inside the network. The four pages are
+**Overview**, **Runs** (timeline per run), **Approvals** (pending actions with the exact
+`args_digest`) and **Usage & cost** (14-day cost series, cache efficiency, tokens, budget). It is
+`force-dynamic`, so no API is needed to build the image.
 
 ### Durable runs
 
@@ -286,7 +315,7 @@ export ACP_OTEL_TRACE_SAMPLE_RATIO=1.0
 ## Layout
 ```
 apps/api      FastAPI service and worker: ledger, policy, approvals, durable runs, gateway, budgets, replay, evals, metrics
-apps/console  Next.js console (not started)
+apps/console  Next.js console: overview, run timeline, approval queue, usage and cost charts
 sdk/python    Python SDK: GovernedClient and @governed_tool over the /v1 API
 ops           Prometheus scrape config and a provisioned Grafana dashboard
 docs          spec, architecture and decision records
@@ -343,5 +372,12 @@ with zero extra handler calls.
   `/v1/budget`). The bundled Prometheus and Grafana are local-development defaults with anonymous
   read-only access; they are not hardened for anything shared.
 - The SDK covers governed actions (submit, poll, decide, execute); run creation and replay are
-  still REST calls. The console is not started.
+  still REST calls. The console reads and decides actions, but creating runs and replaying them
+  are REST/SDK operations, not console forms.
+- The console is single-tenant per deployment and has no login of its own. Anyone who can reach
+  it sees the tenant its server-side key can read, so put it behind your own auth proxy before
+  exposing it. It refreshes on navigation, not over a websocket.
+- The console's charts are built by requesting one UTC-day usage window at a time (14 requests
+  per usage page), because `/v1/usage` aggregates one window rather than returning a series. If a
+  per-day usage endpoint is added, the console should switch to it.
 - The audit tables are append-only by convention, not yet enforced by database grants.
