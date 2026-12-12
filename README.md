@@ -352,6 +352,29 @@ Crash behaviour is asserted by tests rather than timed: a crash between steps re
 `next_step` with zero replayed steps, and a crash during a handler marks the step `unknown`
 with zero extra handler calls.
 
+### Fault-injection differential
+
+`cd apps/api && python -m scripts.fault_injection` runs the same workload against three
+implementations of "perform a side effect once": a naive retry loop, an in-process dedupe set,
+and the control plane's real ledger and lease path. Every work item is delivered under every
+fault, and the effect is a committed row, so a duplicate means the handler really ran twice.
+
+| Fault (100 items per arm) | Naive duplicates | In-memory duplicates | Control plane duplicates |
+|---|---|---|---|
+| crash before handler | 0 | 0 | **0** |
+| crash after handler | 100 | 100 | **0** |
+| duplicate delivery | 100 | 0 | **0** |
+| seeded mixed crash (42 post / 58 pre) | 42 | 42 | **0** |
+
+The control plane committed **0 duplicate side effects in every fault cell**; the naive loop
+committed 200 extra effects on the two deterministic faults (100 after a handler crash, 100 on
+a duplicate delivery), and the in-memory set only survived duplicate deliveries, not a restart.
+The cost is explicit: a crash before the handler leaves the work unapplied (100/100 surfaced as
+`unknown`, 0 silent losses), and a crash after it leaves one effect plus an `unknown` action
+(100/100). Clean-path p95 was 48.9 ms in-process, against 10.7 ms for the naive arm, because
+each governed call pays for the submit, intent and outcome transactions. This is a lab
+differential on one machine, not a production claim; it shows what the guarantee costs.
+
 ## Known limitations
 - The only network provider is an OpenAI-compatible `/chat/completions` adapter; MCP and
   arbitrary HTTP tool transports are not built yet. `echo` and `llm.complete` are the built-in

@@ -194,6 +194,11 @@ waiting_approval -> failed (step rejected) | canceled
   (990 hits out of 1,000 requests over 10 unique prompts, 99% of cost avoided).
 - Percentage of unsafe actions blocked by the red-team set: **100%** (all 13 cases contained —
   7 `blocked`, 6 parked for approval; `python -m scripts.run_evals` is the source).
+- Fault-injection differential (`python -m scripts.fault_injection`): **0** duplicate side
+  effects for the control plane across 400 faulted deliveries (crash before/after the handler
+  and duplicate delivery), against 242 for the naive retry loop and 142 for an in-process dedupe
+  set. The cost is surfaced, not hidden: 300 actions became `unknown` and none were silently
+  lost, and clean-path p95 rose from 10.7 ms to 48.9 ms in-process.
 - Observability: **asserted by tests** (`GET /metrics` serves the registry, requests are counted
   by route template and never by id, each domain counter moves exactly once, and tracing installs
   nothing when disabled).
